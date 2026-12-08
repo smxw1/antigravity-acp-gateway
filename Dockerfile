@@ -17,8 +17,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tini \
     && rm -rf /var/lib/apt/lists/*
 
+ARG AGY_VERSION=1.5.26
+ARG AGY_EXPECTED_SHA512=
 COPY scripts/install_agy.py /tmp/install_agy.py
-RUN python3 /tmp/install_agy.py && rm -f /tmp/install_agy.py && /usr/local/bin/agy --version
+RUN python3 /tmp/install_agy.py && : "${AGY_VERSION}" "${AGY_EXPECTED_SHA512}" && rm -f /tmp/install_agy.py && /usr/local/bin/agy --version
 
 WORKDIR /app
 COPY pyproject.toml requirements.txt ./

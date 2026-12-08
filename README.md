@@ -44,6 +44,17 @@ docker compose up -d --build agw-acp-1
 
 服务默认绑定在 `127.0.0.1:8765`（可通过 `.env` 中的 `ACP_PORT_1` 修改）。
 
+### 升级官方 `agy` CLI
+
+首次构建会自动从官方 Manifest 拉取最新并通过 SHA-512 校验的 `agy` 二进制（当前已验证至 `1.5.26`）。已有镜像升级时，通过 `--build-arg AGY_VERSION=<版本号>` 即可跳过该层缓存并保留底层 `apt` 缓存：
+
+```bash
+docker compose build --build-arg AGY_VERSION=1.5.26 agw-acp-1
+docker compose up -d agw-acp-1
+```
+
+如需严格锁定二进制摘要，可同时传入 `--build-arg AGY_EXPECTED_SHA512=<128位hex>`。
+
 ### 3. 登录 Google 账号
 
 - **方式 A（推荐，Web 面板）**：访问 `http://127.0.0.1:8765/panel`，使用 `ACP_PANEL_PASSWORD`（未设置时为 `ACP_API_KEY`）登录后，在「账号管理」点击「添加并登录账号」，按引导完成 OAuth 授权。

@@ -12,6 +12,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        AGY_VERSION: "${AGY_VERSION:-1.5.26}"
+        AGY_EXPECTED_SHA512: "${AGY_EXPECTED_SHA512:-}"
     container_name: agw-acp-1
     init: true
     stop_grace_period: 30s
