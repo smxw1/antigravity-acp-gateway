@@ -11,3 +11,5 @@ data/
 .env.*
 !.env.example
 tests/
+.github/
+assets/

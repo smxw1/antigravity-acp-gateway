@@ -1,73 +1,131 @@
-# Antigravity ACP Gateway
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.svg" />
+    <img alt="Antigravity ACP Gateway" src="./assets/banner-light.svg" width="880" />
+  </picture>
+</p>
 
-面向生产部署的 **OpenAI / Anthropic / Gemini** 三协议统一网关，底层直接驱动官方未改动的 Google Antigravity CLI（`agy acp`）JSON-RPC 2.0 协议，提供干净进程隔离、虚拟 MCP 工具桥接、多账号轮询池、Headless OAuth 面板与实时用量/额度监控。
+<p align="center">
+  <strong>English</strong> &nbsp;&middot;&nbsp;
+  <a href="./README_ZH.md">简体中文</a> &nbsp;&middot;&nbsp;
+  <a href="#architecture">Architecture</a> &nbsp;&middot;&nbsp;
+  <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
+  <a href="#client-setup">Client Setup</a> &nbsp;&middot;&nbsp;
+  <a href="#configuration">Configuration</a> &nbsp;&middot;&nbsp;
+  <a href="#versioning--releases">Releases</a> &nbsp;&middot;&nbsp;
+  <a href="./CHANGELOG.md">Changelog</a>
+</p>
 
-## 核心特性
-
-- **三协议原生兼容**：
-  - OpenAI：`POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/models`（支持流式 SSE、思考链 `reasoning_content`、工具调用、多模态图片、自动回传 `usage`）
-  - Anthropic：`POST /v1/messages`、`GET /v1/models`（支持 `thinking`、流式 SSE 事件、并行 `tool_use` / `tool_result`）
-  - Gemini：`POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`、`GET /v1beta/models`
-- **官方 `agy acp` 干净隔离**：
-  - 按账号独立隔离 `HOME`、`XDG_*`、`--gemini-dir` 与无内置工具的 `minimal-gateway` 自定义 Agent（`tools: []`，杜绝容器本地命令误执行）。
-  - 子进程自动剥离继承的 `GEMINI_*` / `GOOGLE_*` / `GCLOUD_*` / `VERTEX_*` / `CLIPROXYAPI_*` 及网关密钥，强制禁用遥测与默认全局定制项（`--disable-telemetry`、`--include-default-customizations=false`），并自动协商标准 ACP `systemPrompt` 能力（向下兼容 `_meta.antigravity.systemPrompt.append`）。
-- **多轮原生会话复用**：支持 `ACP_SESSION_REUSE=memory`（热内存复用，默认）、`resume`（磁盘 `session/resume` 跨进程恢复）与 `off`（无状态单轮）。
-- **虚拟 MCP 工具闭环**：通过本地回环 `127.0.0.1` Virtual MCP Server 挂起并桥接外部声明的任意函数工具，支持多轮 `tool_call -> tool_result` 完整闭环。
-- **多账号池与韧性保护**：
-  - 支持多 Google 账号轮询与最小负载调度、按账号独立配置出站代理（强制回环 `NO_PROXY`）、空闲进程休眠。
-  - 双通道识别上游账号停用（JSON-RPC `error.data` 与流式横幅），自动禁用异常槽位并零泄漏无感故障转移。
-  - 429 连续重试快速失败与流式首包前状态码透传，方便上游路由/聚合器（如 New-API）切换渠道。
-- **Web 控制面板**：
-  - 内置无构建轻量面板（默认浅色主题，支持深色切换）：账号管理、浏览器/Headless OAuth 授权回调中继、连通测试、单账号发消息测试、官方双窗口额度查询、用量与费用统计、多 API 子令牌签发/吊销、实时日志查看。
-  - 可选的编码客户端提示词清洗（热生效）：内置 21 条常见编码 CLI 触发词规范化规则、自定义线性 `O(N)` glob 规则、客户端身份改写及工具 Schema 描述脱敏（可一键关闭透传）。
+<p align="center">
+  <a href="https://github.com/smxw1/antigravity-acp-gateway/releases"><img src="https://img.shields.io/github/v/release/smxw1/antigravity-acp-gateway?style=flat-square&color=2563eb" alt="Latest Release" /></a>
+  <a href="https://github.com/smxw1/antigravity-acp-gateway/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/smxw1/antigravity-acp-gateway/ci.yml?style=flat-square&label=CI" alt="CI Status" /></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-2563eb?style=flat-square" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/agy-1.5.26_(Zero_Patch)-0d9488?style=flat-square" alt="Official agy 1.5.26 Zero Patch" />
+  <img src="https://img.shields.io/badge/APIs-OpenAI_%7C_Anthropic_%7C_Gemini-7c3aed?style=flat-square" alt="OpenAI Anthropic Gemini" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
+</p>
 
 ---
 
-## 快速开始（Docker Compose）
+Production-ready **OpenAI / Anthropic / Gemini** unified API gateway driven directly by the **unmodified official Google Antigravity CLI (`agy acp`)** JSON-RPC 2.0 protocol — zero binary patching, clean-room per-account isolation, suspended Virtual MCP tool loops, multi-account failover, and a zero-build Web Control Panel.
 
-### 1. 准备配置与数据目录
+## Key Features
+
+- **Native 3-Protocol Compatibility**:
+  - **OpenAI**: `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` (SSE streaming, `reasoning_content`, tool calls, multimodal images, accurate `usage`).
+  - **Anthropic**: `POST /v1/messages`, `GET /v1/models` (`thinking` blocks, SSE event framing, parallel `tool_use` / `tool_result`).
+  - **Gemini**: `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent`, `GET /v1beta/models`.
+- **Clean-Room Official `agy acp` Isolation (Zero Binary Patch)**:
+  - Runs the official SHA-512 verified `agy` binary unmodified (verified through `1.5.26`).
+  - Isolates `HOME`, `XDG_*`, and `--gemini-dir` per account using a `minimal-gateway` custom agent (`tools: []` so built-in shell/file tools can never execute on the host).
+  - Scrubs inherited `GEMINI_*` / `GOOGLE_*` / `GCLOUD_*` / `VERTEX_*` / `CLIPROXYAPI_*` and gateway secrets from worker environments, enforces `--disable-telemetry` and `--include-default-customizations=false`, and negotiates standard ACP `systemPrompt` capability with fallback to `_meta.antigravity.systemPrompt.append`.
+- **Cross-Turn Session Reuse**: Supports `ACP_SESSION_REUSE=memory` (warm in-RAM reuse, default, `180s` idle TTL), `resume` (`session/resume` across restarts), and `off` (stateless).
+- **Suspended Virtual MCP Tool Loop**: Bridges arbitrary client-declared functions over loopback `127.0.0.1`, parking the ACP turn in `SUSPENDED_TOOL` until the client posts `tool_result`.
+- **Multi-Account Pool & Resilience**:
+  - Round-robin and least-load routing, per-account HTTP/SOCKS5 outbound proxies (with forced loopback `NO_PROXY`), and idle process hibernation.
+  - Dual-channel upstream ToS-disabled detection (JSON-RPC `error.data` + streaming banner) with automatic slot disablement and seamless failover.
+  - Consecutive HTTP 429 fast-fail and pre-header status relay for clean upstream aggregator routing (e.g., New-API).
+- **Built-in Web Console (`/panel`)**:
+  - Zero-build light/dark console: account management, browser & headless OAuth callback relay, connectivity & per-account message tests, official dual-window quota monitor, usage & cost analytics, multi-token API key issuance/revocation, live logs, and optional hot-reloaded coding-CLI prompt hygiene (21 built-in WAF rules, custom linear `O(N)` glob rules, client identity normalization, and JSON Schema description scrubbing).
+
+---
+
+<a id="architecture"></a>
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/arch-overview-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/arch-overview-light.svg" />
+    <img alt="Antigravity ACP Gateway Architecture" src="./assets/arch-overview-light.svg" width="940" />
+  </picture>
+</p>
+
+### Virtual MCP Suspended Tool Loop & Warm Session Reuse
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/seq-tool-loop-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/seq-tool-loop-light.svg" />
+    <img alt="Virtual MCP Suspended Tool Loop Sequence" src="./assets/seq-tool-loop-light.svg" width="940" />
+  </picture>
+</p>
+
+---
+
+<a id="quick-start"></a>
+
+## Quick Start
+
+### Option A: Docker Compose (Build from Source)
 
 ```bash
 git clone https://github.com/smxw1/antigravity-acp-gateway.git
 cd antigravity-acp-gateway
 cp .env.example .env
-# 编辑 .env，务必设置强随机的 ACP_API_KEY（以及可选的 ACP_PANEL_PASSWORD）
+# Edit .env and set a strong ACP_API_KEY (and optional ACP_PANEL_PASSWORD)
 mkdir -p ./data/acct_01
 chown -R 10001:10001 ./data/acct_01
-```
 
-### 2. 构建并启动服务
-
-```bash
 docker compose up -d --build agw-acp-1
 ```
 
-服务默认绑定在 `127.0.0.1:8765`（可通过 `.env` 中的 `ACP_PORT_1` 修改）。
+By default the gateway listens on `127.0.0.1:8765` (customize via `ACP_PORT_1` in `.env`).
 
-### 升级官方 `agy` CLI
+### Option B: Prebuilt Multi-Arch Container Image (GHCR)
 
-首次构建会自动从官方 Manifest 拉取最新并通过 SHA-512 校验的 `agy` 二进制（当前已验证至 `1.5.26`）。已有镜像升级时，通过 `--build-arg AGY_VERSION=<版本号>` 即可跳过该层缓存并保留底层 `apt` 缓存：
+Tagged releases automatically publish `linux/amd64` and `linux/arm64` images to GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/smxw1/antigravity-acp-gateway:latest
+# Or pin a specific release tag:
+docker pull ghcr.io/smxw1/antigravity-acp-gateway:v0.2.0
+```
+
+### Upgrading Official `agy` CLI
+
+Fresh Docker builds automatically fetch the latest official SHA-512 verified `agy` binary (currently verified on `1.5.26`). To refresh `agy` in an existing image without clearing the `apt` layer cache:
 
 ```bash
 docker compose build --build-arg AGY_VERSION=1.5.26 agw-acp-1
 docker compose up -d agw-acp-1
 ```
 
-如需严格锁定二进制摘要，可同时传入 `--build-arg AGY_EXPECTED_SHA512=<128位hex>`。
+To strictly pin a specific binary digest, also pass `--build-arg AGY_EXPECTED_SHA512=<128-char-hex>`.
 
-### 3. 登录 Google 账号
+### Signing In a Google Account
 
-- **方式 A（推荐，Web 面板）**：访问 `http://127.0.0.1:8765/panel`，使用 `ACP_PANEL_PASSWORD`（未设置时为 `ACP_API_KEY`）登录后，在「账号管理」点击「添加并登录账号」，按引导完成 OAuth 授权。
-- **方式 B（命令行 Headless 登录）**：
+- **Web Console (Recommended)**: Open `http://127.0.0.1:8765/panel`, sign in with `ACP_PANEL_PASSWORD` (defaults to `ACP_API_KEY`), and click **Add & Sign In Account** to complete browser or headless OAuth callback relay.
+- **CLI Headless Login**:
   ```bash
   docker compose run --rm agw-acp-1 /app/scripts/login_account.sh
   ```
 
----
+### Bare-Metal Python 3.11+ & systemd
 
-## 裸机安装（Python 3.11+）
-
-前提：本机已安装官方 `agy` CLI 并在 `PATH` 中（或通过 `AGY_BIN` 指定绝对路径）。
+Prerequisite: official `agy` CLI available on `PATH` (or via `AGY_BIN`).
 
 ```bash
 pip install -r requirements.txt
@@ -75,86 +133,123 @@ export ACP_API_KEY="replace-with-strong-secret"
 python -m agw_acp
 ```
 
-Linux systemd 部署模板见 [deploy/agw-acp-gateway.service](deploy/agw-acp-gateway.service)。
+See [deploy/agw-acp-gateway.service](./deploy/agw-acp-gateway.service) for a production Linux systemd unit.
 
 ---
 
-## API 调用示例
+<a id="client-setup"></a>
 
-### OpenAI Chat Completions
+## Client Setup
+
+### Claude Code
 
 ```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8765"
+export ANTHROPIC_API_KEY="your-api-key"
+export ANTHROPIC_MODEL="gemini-4-carbon-low"
+claude
+```
+
+### Codex CLI (`~/.codex/config.toml`)
+
+```toml
+model = "gemini-4-carbon"
+model_reasoning_effort = "low"
+model_provider = "antigravity"
+
+[model_providers.antigravity]
+name = "Antigravity ACP Gateway"
+base_url = "http://127.0.0.1:8765/v1"
+env_key = "ACP_API_KEY"
+wire_api = "responses"
+```
+
+### Direct HTTP Examples
+
+```bash
+# OpenAI Chat Completions
 curl -s http://127.0.0.1:8765/v1/chat/completions \
   -H "Authorization: Bearer $ACP_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "gemini-4-carbon-low",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-```
+  -d '{"model":"gemini-4-carbon-low","messages":[{"role":"user","content":"Hello!"}]}'
 
-### Anthropic Messages
-
-```bash
+# Anthropic Messages
 curl -s http://127.0.0.1:8765/v1/messages \
   -H "x-api-key: $ACP_API_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "claude-sonnet-5-5-low",
-    "max_tokens": 1024,
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-```
+  -d '{"model":"claude-sonnet-5-5-low","max_tokens":1024,"messages":[{"role":"user","content":"Hello!"}]}'
 
-### Gemini GenerateContent
-
-```bash
+# Gemini GenerateContent
 curl -s "http://127.0.0.1:8765/v1beta/models/gemini-4-carbon-low:generateContent" \
   -H "x-goog-api-key: $ACP_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "contents": [{"role": "user", "parts": [{"text": "Hello!"}]}]
-  }'
+  -d '{"contents":[{"role":"user","parts":[{"text":"Hello!"}]}]}'
 ```
 
 ---
 
-## 关键环境变量
+<a id="configuration"></a>
 
-完整列表见 [.env.example](.env.example)：
+## Configuration
 
-| 变量名 | 默认值 | 说明 |
+Full reference in [.env.example](./.env.example):
+
+| Variable | Default | Description |
 | --- | --- | --- |
-| `ACP_API_KEY` | *(必填)* | API 主密钥（支持 `Authorization: Bearer`、`x-api-key`、`x-goog-api-key`） |
-| `ACP_PANEL_PASSWORD` | 同 `ACP_API_KEY` | Web 控制面板独立登录密码 |
-| `ACP_SESSION_REUSE` | `memory` | 多轮会话复用模式：`memory` / `resume` / `off` |
-| `ACP_IDLE_SESSION_TTL` | `180` | `memory` 模式下空闲会话保活秒数 |
-| `ACP_DEFAULT_MODEL` | `gemini-4-carbon` | 默认上游模型 |
-| `ACP_DEFAULT_THOUGHT_LEVEL` | `low` | 默认思考档位（`low` / `medium` / `high` / `xhigh`） |
-| `ACP_MAX_SESSIONS` | `200` | 并发 ACP 会话上限（支持 `auto` 按可用内存估算） |
-| `ACP_MAX_429_RETRIES` | `2` | 单账号连续 429 重试快速失败阈值（`0` 关闭） |
-| `ACP_WAF_REWRITE` | `true` | 是否开启编码客户端触发词规范化（面板可热切换） |
-| `ACP_CLIENT_IDENTITY_MODE` | `rewrite` | 客户端身份改写：`rewrite` / `off`（面板可热切换） |
-| `ACP_SANITIZE_TOOLS_DESCRIPTION` | `true` | 是否清洗工具及 JSON Schema 描述（面板可热切换） |
-| `ACP_TRUSTED_PROXY_IPS` | *(空)* | 反向代理可信 IP/CIDR 列表，留空不信任 `X-Forwarded-For` |
+| `ACP_API_KEY` | *(required)* | Master API key (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`) |
+| `ACP_PANEL_PASSWORD` | same as `ACP_API_KEY` | Dedicated password for `/panel` Web Console |
+| `ACP_SESSION_REUSE` | `memory` | Cross-turn session reuse: `memory` / `resume` / `off` |
+| `ACP_IDLE_SESSION_TTL` | `180` | Idle session keep-alive seconds in `memory` mode |
+| `ACP_DEFAULT_MODEL` | `gemini-4-carbon` | Default upstream model |
+| `ACP_DEFAULT_THOUGHT_LEVEL` | `low` | Default thinking tier (`low` / `medium` / `high` / `xhigh`) |
+| `ACP_ONESHOT_TOOL_NAMES` | *(empty)* | Optional comma-separated tools released immediately after `tool_calls` |
+| `ACP_MAX_SESSIONS` | `200` | Concurrent ACP session ceiling (supports `auto`) |
+| `ACP_MAX_429_RETRIES` | `2` | Consecutive HTTP 429 retries before fast-failing (`0` disables) |
+| `ACP_WAF_REWRITE` | `true` | Optional coding-CLI WAF trigger normalization (hot-toggleable in panel) |
+| `ACP_CLIENT_IDENTITY_MODE` | `rewrite` | Client identity normalization: `rewrite` / `off` (hot-toggleable) |
+| `ACP_SANITIZE_TOOLS_DESCRIPTION` | `true` | Scrub tool & JSON Schema descriptions (hot-toggleable) |
+| `ACP_TRUSTED_PROXY_IPS` | *(empty)* | Trusted reverse-proxy IPs/CIDRs for `X-Forwarded-For` |
 
 ---
 
-## 本地测试
+<a id="versioning--releases"></a>
+
+## Versioning & Releases
+
+This project follows [Semantic Versioning](https://semver.org/) with a synchronized version across `agw_acp/__init__.py`, `pyproject.toml`, and [CHANGELOG.md](./CHANGELOG.md).
+
+```bash
+# Verify version consistency across files
+python scripts/bump_version.py --check
+
+# Bump gateway version (and optionally refresh default AGY_VERSION across Docker/Compose/.env.example)
+python scripts/bump_version.py 0.2.1 --agy 1.5.27
+
+# Commit and push annotated tag to trigger automated CI, GHCR multi-arch images, and GitHub Release
+git add -A && git commit -m "chore(release): v0.2.1"
+git tag -a v0.2.1 -m "Release v0.2.1"
+git push origin main --follow-tags
+```
+
+Pushing a `vX.Y.Z` tag runs [.github/workflows/release.yml](./.github/workflows/release.yml): verifies version parity & full `pytest`, builds `.whl` / `.tar.gz` + `SHA256SUMS.txt`, publishes multi-arch `linux/amd64` + `linux/arm64` images to GHCR, and creates the GitHub Release from `CHANGELOG.md`.
+
+---
+
+## Local Testing
 
 ```bash
 pip install -e ".[dev]"
-python -B -m pytest -v
+python -B -m pytest -v -p no:cacheprovider
 ```
 
-所有测试基于内置的独立 Mock ACP 进程（`tests/mock_agy_acp.py`），无需联网或真实账号即可完整验证协议转换、多账号故障转移、挂起工具调用、OAuth 回调与面板接口。
+All tests run against the built-in mock ACP subprocess (`tests/mock_agy_acp.py`) — no network access or Google account required.
 
-## 安全提示
+## Security Notes
 
-- 切勿将 `.env` 或 `data/` 目录提交到版本库（已在 `.gitignore` 中排除）。
-- 若需公网暴露控制面板或 API，务必通过 HTTPS 反向代理转发，并配置高强度 `ACP_API_KEY` 与独立 `ACP_PANEL_PASSWORD`。
+- Never commit `.env` or `data/` directories (excluded in [.gitignore](./.gitignore)).
+- Always front the gateway with HTTPS when exposing `/panel` or API routes beyond loopback, and set a strong `ACP_API_KEY` plus a separate `ACP_PANEL_PASSWORD`.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](./LICENSE)

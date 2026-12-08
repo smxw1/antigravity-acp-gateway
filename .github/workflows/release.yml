@@ -1,0 +1,227 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify build and artifacts without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify & Build Artifacts
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      agy_version: ${{ steps.meta.outputs.agy_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install build & test dependencies
+        run: python -m pip install --upgrade pip build && pip install -e ".[dev]"
+
+      - name: Resolve and validate release metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          CODE_VER="$(python -B -c 'import agw_acp; print(agw_acp.__version__)')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            python -B scripts/bump_version.py --check --tag "${TAG}"
+          else
+            TAG="v${CODE_VER}"
+            python -B scripts/bump_version.py --check
+          fi
+          AGY_VER="$(grep '^ARG AGY_VERSION=' Dockerfile | head -n1 | cut -d= -f2 | tr -d '\r')"
+          IS_PRE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${CODE_VER}" >> "${GITHUB_OUTPUT}"
+          echo "agy_version=${AGY_VER}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved tag=${TAG} version=${CODE_VER} agy_version=${AGY_VER} prerelease=${IS_PRE}"
+
+      - name: Static checks & pytest
+        run: |
+          python -B -m compileall -q agw_acp scripts tests
+          node --check agw_acp/static/panel.js
+          python -B -c "import pathlib, sys; b = pathlib.Path('scripts/login_account.sh').read_bytes(); sys.exit(1 if b'\r\n' in b else 0)"
+          python -B -m pytest -v -p no:cacheprovider
+
+      - name: Build Python packages & clean source tarball
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          python -m build --outdir dist
+          git archive --format=tar.gz \
+            --prefix="antigravity-acp-gateway-${RELEASE_TAG}/" \
+            -o "dist/antigravity-acp-gateway-${RELEASE_TAG}.tar.gz" \
+            HEAD
+          (cd dist && sha256sum * > /tmp/SHA256SUMS.txt)
+          mv /tmp/SHA256SUMS.txt dist/SHA256SUMS.txt
+          ls -la dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  docker:
+    name: Build & Push Multi-Arch GHCR Image
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: docker_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ needs.verify.outputs.is_prerelease == 'false' }}
+
+      - name: Build and push linux/amd64 + linux/arm64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          build-args: |
+            AGY_VERSION=${{ needs.verify.outputs.agy_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Compose release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_VER: ${{ needs.verify.outputs.version }}
+          AGY_VER: ${{ needs.verify.outputs.agy_version }}
+          REPO_LOWER: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          ver = os.environ["RELEASE_VER"]
+          tag = os.environ["RELEASE_TAG"]
+          agy_ver = os.environ["AGY_VER"]
+          repo_lower = os.environ["REPO_LOWER"].lower()
+
+          body = ""
+          cl = pathlib.Path("CHANGELOG.md")
+          if cl.is_file():
+              text = cl.read_text(encoding="utf-8")
+              m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+              if m:
+                  body = m.group(1).strip()
+
+          if not body:
+              body = f"Release `{tag}` of Antigravity ACP Gateway."
+
+          footer = f"""
+
+          ---
+
+          ### Container Image (Multi-Arch `linux/amd64` + `linux/arm64`)
+          ```bash
+          docker pull ghcr.io/{repo_lower}:{tag}
+          ```
+          - Verified official `agy` CLI build arg: `{agy_ver}` (zero binary patching, SHA-512 verified)
+
+          ### Verify Checksums
+          ```bash
+          sha256sum -c SHA256SUMS.txt
+          ```
+          """
+          notes = body + "\n" + "\n".join(line[10:] if line.startswith("          ") else line for line in footer.splitlines())
+          pathlib.Path("/tmp/release_notes.md").write_text(notes.strip() + "\n", encoding="utf-8")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          IS_PRE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${IS_PRE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "${RELEASE_TAG}" dist/* \
+            --title "Antigravity ACP Gateway ${RELEASE_TAG}" \
+            --notes-file /tmp/release_notes.md \
+            "${EXTRA_ARGS[@]}"
