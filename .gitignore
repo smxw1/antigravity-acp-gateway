@@ -1,0 +1,25 @@
+# Secrets & local runtime data
+.env
+.env.*
+!.env.example
+data/
+.agw_acp_data/
+*.log
+*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

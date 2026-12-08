@@ -1,0 +1,99 @@
+# Linux server deployment for agw-acp-gateway.
+#
+# Before first start:
+#   1) cp .env.example .env  (set a strong ACP_API_KEY)
+#   2) mkdir -p ./data/acct_01 && chown -R 10001:10001 ./data/acct_01
+#   3) Interactive SSH/headless login for account 1 (prints OAuth URL, paste code back):
+#      docker compose run --rm agw-acp-1 /app/scripts/login_account.sh
+#   4) docker compose up -d agw-acp-1
+
+services:
+  agw-acp-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agw-acp-1
+    init: true
+    stop_grace_period: 30s
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 524288
+    ports:
+      - "127.0.0.1:${ACP_PORT_1:-8765}:8765"
+    environment:
+      ACP_HOST: "0.0.0.0"
+      ACP_PORT: "8765"
+      ACP_API_KEY: "${ACP_API_KEY:?Please set ACP_API_KEY in .env}"
+      ACP_PANEL_PASSWORD: "${ACP_PANEL_PASSWORD:-}"
+      ACP_TRUSTED_PROXY_IPS: "${ACP_TRUSTED_PROXY_IPS:-}"
+      ACP_DATA_DIR: "/data"
+      ACP_ISOLATED_HOME: "true"
+      ACP_FORCE_FILE_TOKEN_STORAGE: "true"
+      ACP_PROXY_URL: "${ACP_PROXY_URL_1:-}"
+      ACP_DEFAULT_MODEL: "${ACP_DEFAULT_MODEL:-gemini-4-carbon}"
+      ACP_DEFAULT_THOUGHT_LEVEL: "${ACP_DEFAULT_THOUGHT_LEVEL:-low}"
+      ACP_SESSION_REUSE: "${ACP_SESSION_REUSE:-memory}"
+      ACP_IDLE_SESSION_TTL: "${ACP_IDLE_SESSION_TTL:-180}"
+      ACP_TOOL_WAIT_TIMEOUT: "${ACP_TOOL_WAIT_TIMEOUT:-60}"
+      ACP_ACCOUNT_IDLE_TTL: "${ACP_ACCOUNT_IDLE_TTL:-120}"
+      ACP_ACCOUNT_COOLDOWN_SECONDS: "${ACP_ACCOUNT_COOLDOWN_SECONDS:-60}"
+      ACP_QUOTA_REFRESH_MIN_INTERVAL: "${ACP_QUOTA_REFRESH_MIN_INTERVAL:-30}"
+      ACP_ONESHOT_TOOL_NAMES: "${ACP_ONESHOT_TOOL_NAMES:-}"
+      ACP_CLEANUP_RETENTION_DAYS: "${ACP_CLEANUP_RETENTION_DAYS:-3}"
+      ACP_INIT_TIMEOUT: "${ACP_INIT_TIMEOUT:-60}"
+      ACP_TURN_TIMEOUT: "${ACP_TURN_TIMEOUT:-900}"
+      ACP_IDLE_STREAM_TIMEOUT: "${ACP_IDLE_STREAM_TIMEOUT:-240}"
+      ACP_MAX_429_RETRIES: "${ACP_MAX_429_RETRIES:-2}"
+      ACP_STREAM_PRE_HEADER_TIMEOUT: "${ACP_STREAM_PRE_HEADER_TIMEOUT:-25}"
+      ACP_SSE_KEEPALIVE_INTERVAL: "${ACP_SSE_KEEPALIVE_INTERVAL:-10}"
+      ACP_MAX_SESSIONS: "${ACP_MAX_SESSIONS:-200}"
+      ACP_ALWAYS_STREAM_USAGE: "${ACP_ALWAYS_STREAM_USAGE:-true}"
+      ACP_QUOTA_API_URL: "${ACP_QUOTA_API_URL:-https://daily-cloudcode-pa.googleapis.com}"
+      ACP_ALLOW_SIGNATURE_TOOL_RESUME: "${ACP_ALLOW_SIGNATURE_TOOL_RESUME:-false}"
+      ACP_SYSTEM_PROMPT_MODE: "${ACP_SYSTEM_PROMPT_MODE:-meta_append}"
+      ACP_HISTORY_KEEP_IMAGES: "${ACP_HISTORY_KEEP_IMAGES:-4}"
+      ACP_HISTORY_TOOL_RESULT_MAX_CHARS: "${ACP_HISTORY_TOOL_RESULT_MAX_CHARS:-0}"
+      ACP_MODEL_RATES_JSON: "${ACP_MODEL_RATES_JSON:-}"
+      ACP_WAF_REWRITE: "${ACP_WAF_REWRITE:-true}"
+      ACP_WAF_REWRITE_CUSTOM_RULES: "${ACP_WAF_REWRITE_CUSTOM_RULES:-}"
+      ACP_CLIENT_IDENTITY_MODE: "${ACP_CLIENT_IDENTITY_MODE:-rewrite}"
+      ACP_CLIENT_IDENTITY_KEYWORDS: "${ACP_CLIENT_IDENTITY_KEYWORDS:-}"
+      ACP_SANITIZE_TOOLS_DESCRIPTION: "${ACP_SANITIZE_TOOLS_DESCRIPTION:-true}"
+      ACP_LOG_LEVEL: "${ACP_LOG_LEVEL:-INFO}"
+      NO_PROXY: "127.0.0.1,localhost,::1"
+      no_proxy: "127.0.0.1,localhost,::1"
+    volumes:
+      - ./data/acct_01:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # Multi-account example (each account gets its own isolated /data volume and optional residential proxy):
+  # agw-acp-2:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   container_name: agw-acp-2
+  #   init: true
+  #   stop_grace_period: 30s
+  #   restart: unless-stopped
+  #   ulimits:
+  #     nofile:
+  #       soft: 65536
+  #       hard: 524288
+  #   ports:
+  #     - "127.0.0.1:${ACP_PORT_2:-8766}:8765"
+  #   environment:
+  #     ACP_HOST: "0.0.0.0"
+  #     ACP_PORT: "8765"
+  #     ACP_API_KEY: "${ACP_API_KEY:?Please set ACP_API_KEY in .env}"
+  #     ACP_DATA_DIR: "/data"
+  #     ACP_ISOLATED_HOME: "true"
+  #     ACP_PROXY_URL: "${ACP_PROXY_URL_2:-}"
+  #     NO_PROXY: "127.0.0.1,localhost,::1"
+  #     no_proxy: "127.0.0.1,localhost,::1"
+  #   volumes:
+  #     - ./data/acct_02:/data
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.git/
+.venv/
+venv/
+.agw_acp_data/
+data/
+.env
+.env.*
+!.env.example
+tests/

@@ -1,0 +1,30 @@
+[Unit]
+Description=AGW ACP Gateway (OpenAI & Anthropic API over official agy acp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agwacp
+Group=agwacp
+WorkingDirectory=/opt/agw-acp-gateway
+# Defaults first; EnvironmentFile loaded afterwards so operator .env cleanly overrides any key.
+Environment=ACP_HOST=127.0.0.1
+Environment=ACP_PORT=8765
+Environment=ACP_DATA_DIR=/var/lib/agw-acp-gateway/acct_01
+Environment=ACP_ISOLATED_HOME=true
+Environment=ACP_FORCE_FILE_TOKEN_STORAGE=true
+Environment=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+Environment=AGY_CLI_DISABLE_AUTO_UPDATE=1
+Environment=AGY_BIN=/usr/local/bin/agy
+Environment=NO_PROXY=127.0.0.1,localhost,::1
+Environment=no_proxy=127.0.0.1,localhost,::1
+EnvironmentFile=/opt/agw-acp-gateway/.env
+ExecStart=/opt/agw-acp-gateway/.venv/bin/python -m agw_acp
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

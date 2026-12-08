@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-acp-gateway"
+version = "0.2.0"
+description = "OpenAI, Anthropic, and Gemini API gateway backed by official Google Antigravity CLI (agy acp) with clean-room process isolation, suspended virtual MCP tool bridging, multi-account pool, and web control panel."
+requires-python = ">=3.11"
+dependencies = [
+    "anyio>=4.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.7.0",
+    "httpx[socks]>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["agw_acp*"]
+
+[tool.setuptools.package-data]
+agw_acp = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider"

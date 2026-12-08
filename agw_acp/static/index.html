@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AGW ACP 控制台</title>
+    <link rel="stylesheet" href="/static/panel.css?v=acp14-20261203" />
+</head>
+<body>
+    <!-- Toast Container -->
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+    <!-- Lockout Banner when non-loopback & unconfigured -->
+    <div id="unconfiguredSection" class="login-screen hidden">
+        <div class="login-card">
+            <div class="login-brand">
+                <div class="brand-mark warn" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 9v4"></path>
+                        <path d="M12 17h.01"></path>
+                        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                    </svg>
+                </div>
+                <div>
+                    <h1>控制面板已安全锁定</h1>
+                    <p class="login-subtitle">非回环地址监听时必须设置访问密码</p>
+                </div>
+            </div>
+            <p class="muted-copy">
+                检测到网关监听在非回环网络接口，但未配置 <code>ACP_PANEL_PASSWORD</code> 或 <code>ACP_API_KEY</code>。为防止公网未授权访问，管理面板已自动锁定。
+            </p>
+            <div class="code-box">export ACP_API_KEY="强随机密钥"
+export ACP_PANEL_PASSWORD="面板密码"</div>
+            <p class="muted-copy">配置环境变量并重启网关后刷新本页即可登录。</p>
+        </div>
+    </div>
+
+    <!-- Login View -->
+    <div id="loginSection" class="login-screen hidden">
+        <div class="login-card">
+            <div class="login-brand">
+                <div class="brand-mark" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                        <polyline points="2 17 12 22 22 17"></polyline>
+                        <polyline points="2 12 12 17 22 12"></polyline>
+                    </svg>
+                </div>
+                <div>
+                    <h1>AGW ACP 控制台</h1>
+                    <p class="login-subtitle">Gateway Control Plane · Official agy acp</p>
+                </div>
+            </div>
+
+            <form id="loginForm" autocomplete="off">
+                <label class="field-label" for="loginPassword">控制面板访问密码（默认同 ACP_API_KEY）</label>
+                <div class="password-field">
+                    <input type="password" id="loginPassword" placeholder="输入面板密码或 ACP_API_KEY" autocomplete="current-password" required />
+                    <button type="button" id="togglePwdBtn" class="icon-btn-inline" aria-label="显示或隐藏密码" title="显示/隐藏密码">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                            <circle cx="12" cy="12" r="3"></circle>
+                        </svg>
+                    </button>
+                </div>
+                <div id="loginError" class="inline-error hidden"></div>
+                <button type="submit" id="loginSubmitBtn" class="btn btn-primary btn-block">登录控制台</button>
+            </form>
+
+            <div class="login-footer-row">
+                <span>恒定时间鉴权 · 防爆破锁定</span>
+                <button type="button" class="chip-btn" data-theme-toggle>切换主题</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main Control Plane Shell (AGW Style) -->
+    <div id="mainSection" class="app-shell hidden">
+        <aside class="app-sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-brand">
+                    <div class="brand-mark sm" aria-hidden="true">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                            <polyline points="2 17 12 22 22 17"></polyline>
+                            <polyline points="2 12 12 17 22 12"></polyline>
+                        </svg>
+                    </div>
+                    <div>
+                        <div class="sidebar-title">AGW 控制台</div>
+                        <div class="sidebar-sub">Gateway Control Plane</div>
+                    </div>
+                </div>
+                <div class="sidebar-version-bar">
+                    <span class="version-mono" id="sidebarVersion">v0.2.0</span>
+                    <span class="version-pill">Official ACP</span>
+                </div>
+            </div>
+
+            <nav class="sidebar-nav" aria-label="主导航">
+                <div class="nav-group">账号授权</div>
+                <button type="button" class="nav-tab" data-tab="login">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
+                    </svg>
+                    <span>Antigravity 认证</span>
+                </button>
+
+                <div class="nav-group">凭证池</div>
+                <button type="button" class="nav-tab active" data-tab="accounts">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                        <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+                        <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+                    </svg>
+                    <span>Antigravity 凭证</span>
+                    <span class="nav-count" id="navAccountCount">0</span>
+                </button>
+
+                <div class="nav-group">观测与系统</div>
+                <button type="button" class="nav-tab" data-tab="stats">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="18" y1="20" x2="18" y2="10"></line>
+                        <line x1="12" y1="20" x2="12" y2="4"></line>
+                        <line x1="6" y1="20" x2="6" y2="14"></line>
+                    </svg>
+                    <span>调用统计</span>
+                </button>
+                <button type="button" class="nav-tab" data-tab="logs">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="4 17 10 11 4 5"></polyline>
+                        <line x1="12" y1="19" x2="20" y2="19"></line>
+                    </svg>
+                    <span>实时日志</span>
+                </button>
+                <button type="button" class="nav-tab" data-tab="overview">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="3"></circle>
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                    </svg>
+                    <span>配置与接入</span>
+                </button>
+            </nav>
+
+            <div class="sidebar-footer">
+                <button type="button" class="chip-btn" data-theme-toggle>深色</button>
+                <button type="button" id="logoutBtn" class="chip-btn danger">退出登录</button>
+            </div>
+        </aside>
+
+        <main class="app-main">
+            <header class="app-topbar">
+                <div>
+                    <h2 id="topbarTitle" class="topbar-title">Antigravity 凭证管理</h2>
+                </div>
+                <div class="topbar-actions">
+                    <span id="loopbackBanner" class="pill warn hidden">本地免密模式</span>
+                    <button type="button" id="refreshAllBtn" class="btn btn-secondary btn-sm">刷新</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-theme-toggle>深色</button>
+                </div>
+            </header>
+
+            <div class="app-content">
+                <!-- TAB 1: Convenient Account OAuth Login -->
+                <section id="tab-login" class="tab-panel">
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>发起 Google 账号认证</h3>
+                                <p class="card-desc">为每个账号分配独立隔离的 <code>HOME</code> 与 <code>--gemini-dir</code>，通过官方 <code>agy acp --login</code> 落盘文件令牌（免桌面钥匙串 / D-Bus）。</p>
+                            </div>
+                            <span class="pill info">Official agy acp --login</span>
+                        </div>
+
+                        <div class="form-grid">
+                            <div class="form-field">
+                                <label class="field-label" for="loginLabel">账号备注名（可选）</label>
+                                <input type="text" id="loginLabel" placeholder="例如：测试号 01 / 美区 Ultra 号" maxlength="80" />
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="loginAccountId">账号槽位 ID（留空自动生成）</label>
+                                <input type="text" id="loginAccountId" placeholder="仅限字母数字下划线连字符，如 acct-01" maxlength="48" />
+                            </div>
+                            <div class="form-field form-field-wide">
+                                <label class="field-label" for="loginProxyUrl">该账号专属出口代理（可选，留空继承全局代理或直连）</label>
+                                <input type="text" id="loginProxyUrl" placeholder="http://user:pass@127.0.0.1:7897 或 socks5h://127.0.0.1:1080" maxlength="512" />
+                            </div>
+                        </div>
+
+                        <div class="form-footer-row">
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="loginUseDefaultSlot" />
+                                <span>写入默认槽位（<code>default</code>，单号兼容模式）</span>
+                            </label>
+                            <button type="button" id="startLoginBtn" class="btn btn-primary">获取登录链接</button>
+                        </div>
+                    </div>
+
+                    <div id="activeFlowCard" class="panel-card hidden">
+                        <div class="card-header">
+                            <div>
+                                <h3>当前登录流程</h3>
+                                <p class="card-desc">
+                                    槽位 <code id="flowAccountId">-</code> · 流程 <code id="flowIdText">-</code> · 剩余 <span id="flowExpiresText" class="tabular">-</span>
+                                </p>
+                            </div>
+                            <span id="flowStatusBadge" class="pill info">启动中</span>
+                        </div>
+
+                        <div class="steps-grid">
+                            <div class="step-box">
+                                <div class="step-head">
+                                    <span class="step-num">1</span>
+                                    <span>打开 Google 授权链接并登录</span>
+                                    <span id="flowModeHint" class="pill neutral">OOB / Loopback</span>
+                                </div>
+                                <div class="url-row">
+                                    <a id="flowAuthUrlLink" class="auth-url-text" href="#" target="_blank" rel="noopener noreferrer">-</a>
+                                    <div class="url-actions">
+                                        <a id="flowOpenUrlBtn" class="btn btn-primary btn-sm" href="#" target="_blank" rel="noopener noreferrer">新窗口打开</a>
+                                        <button type="button" id="copyAuthUrlBtn" class="btn btn-secondary btn-sm">复制链接</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="step-box">
+                                <div class="step-head">
+                                    <span class="step-num">2</span>
+                                    <span>提交回调 URL 或授权码（VPS / Docker 远程便携登录）</span>
+                                </div>
+                                <p class="step-hint">
+                                    授权完成后浏览器会跳转到 <code>localhost</code>（远程服务器提示无法访问属正常现象），直接复制地址栏整段 URL 或页面上的授权码粘贴到下方即可；本网关亦提供直接回调接口 <code id="gatewayCallbackHint">/auth/callback</code>。
+                                </p>
+                                <div class="inline-input-row">
+                                    <input type="text" id="callbackUrlInput" placeholder="粘贴 http://localhost:xxxx/auth/callback?code=...&amp;state=... 或纯授权码" />
+                                    <button type="button" id="submitCallbackBtn" class="btn btn-primary">提交回调完成登录</button>
+                                </div>
+                                <div class="flow-secondary-actions">
+                                    <button type="button" id="pollCallbackBtn" class="btn btn-secondary btn-sm">检测自动回调</button>
+                                    <button type="button" id="cancelFlowBtn" class="btn btn-danger-soft btn-sm">取消本次登录</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="flowOutputWrap" class="flow-output-wrap hidden">
+                            <div class="field-label">agy CLI 实时回显（已脱敏）</div>
+                            <pre id="flowOutputTail" class="code-box"></pre>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- TAB 2: Antigravity Credentials Pool (AGW Style Cards) -->
+                <section id="tab-accounts" class="tab-panel active">
+                    <div class="stats-container stats-4col">
+                        <div class="stat-item total">
+                            <span class="stat-number" id="kpiTotalAccounts">0</span>
+                            <span class="stat-label">凭证总数</span>
+                        </div>
+                        <div class="stat-item normal">
+                            <span class="stat-number" id="kpiReadyAccounts">0</span>
+                            <span class="stat-label">已启用可用</span>
+                        </div>
+                        <div class="stat-item warning">
+                            <span class="stat-number" id="kpiPendingAccounts">0</span>
+                            <span class="stat-label">待授权 / 低额度</span>
+                        </div>
+                        <div class="stat-item disabled">
+                            <span class="stat-number" id="kpiDisabledAccounts">0</span>
+                            <span class="stat-label">已禁用 / 异常</span>
+                        </div>
+                    </div>
+
+                    <div class="batch-bar">
+                        <div class="batch-bar-left">
+                            <label class="checkbox-label compact">
+                                <input type="checkbox" id="selectAllAccounts" />
+                                <span>全选</span>
+                            </label>
+                            <span id="selectedAccountsCount" class="batch-count">已选 0 项</span>
+                            <select id="accountStatusFilter" class="filter-select" aria-label="按状态筛选">
+                                <option value="all">全部状态</option>
+                                <option value="enabled">仅已启用</option>
+                                <option value="disabled">仅已禁用</option>
+                                <option value="error">仅异常报错</option>
+                            </select>
+                        </div>
+                        <div class="batch-bar-right">
+                            <button type="button" id="refreshAllQuotasBtn" class="btn btn-secondary btn-sm">批量查额度</button>
+                            <button type="button" id="batchEnableBtn" class="btn btn-secondary btn-sm">批量启用</button>
+                            <button type="button" id="batchDisableBtn" class="btn btn-secondary btn-sm">批量禁用</button>
+                            <button type="button" id="batchDeleteBtn" class="btn btn-danger-soft btn-sm">批量删除</button>
+                            <button type="button" id="goAddAccountBtn" class="btn btn-primary btn-sm">+ 登录新账号</button>
+                            <button type="button" id="refreshAccountsBtn" class="btn btn-secondary btn-sm">刷新列表</button>
+                        </div>
+                    </div>
+
+                    <div id="accountsModeNotice" class="notice-bar hidden"></div>
+                    <div id="accountsList" class="accounts-list"></div>
+                </section>
+
+                <!-- TAB 3: AGW Call Statistics Dashboard -->
+                <section id="tab-stats" class="tab-panel">
+                    <div class="page-header">
+                        <div>
+                            <h3 id="statsDateTitle">调用统计</h3>
+                            <p class="page-desc">实时汇总当日请求量、成功率、Token 消耗、账号限额分布与模型排行（每 30 秒自动刷新）。</p>
+                        </div>
+                        <div class="page-actions">
+                            <button type="button" id="recalcStatsCostsBtn" class="btn btn-secondary btn-sm">按新价重算费用</button>
+                            <button type="button" id="refreshStatsBtn" class="btn btn-secondary btn-sm">立即刷新</button>
+                        </div>
+                    </div>
+
+                    <div class="stats-container stats-6col">
+                        <div class="stat-item total">
+                            <span class="stat-number" id="statTotalCalls">0</span>
+                            <span class="stat-label">总调用</span>
+                        </div>
+                        <div class="stat-item normal">
+                            <span class="stat-number" id="statSuccessCalls">0</span>
+                            <span class="stat-label">成功</span>
+                        </div>
+                        <div class="stat-item danger">
+                            <span class="stat-number" id="statErrorCalls">0</span>
+                            <span class="stat-label">报错</span>
+                        </div>
+                        <div class="stat-item info">
+                            <span class="stat-number" id="statInputTokens">0</span>
+                            <span class="stat-label">输入 tokens</span>
+                        </div>
+                        <div class="stat-item violet">
+                            <span class="stat-number" id="statOutputTokens">0</span>
+                            <span class="stat-label">输出 tokens</span>
+                        </div>
+                        <div class="stat-item warning">
+                            <span class="stat-number" id="statQuotaUnits">$0.00</span>
+                            <span class="stat-label">今日费用 (USD)</span>
+                        </div>
+                    </div>
+
+                    <!-- Account Consumption Card -->
+                    <div class="panel-card">
+                        <div class="panel-card-header account-consumption-header">
+                            <div>
+                                <h4 class="panel-card-title">账号费用消耗（按模型 API 价格计算）</h4>
+                                <span class="panel-card-meta">按 2026 官方 API 标准单价（USD / 1M tokens），区分输入 / 缓存读 / 缓存写 / 输出 / 思考 Token 实时结算</span>
+                            </div>
+                            <div class="account-consumption-controls">
+                                <select id="statsAccountScope" class="consumption-select" aria-label="统计周期">
+                                    <option value="today">今日消耗</option>
+                                    <option value="total">累计消耗</option>
+                                </select>
+                                <select id="statsAccountProtocol" class="consumption-select" aria-label="通道筛选">
+                                    <option value="all">全部通道</option>
+                                    <option value="openai">OpenAI 通道</option>
+                                    <option value="anthropic">Anthropic 通道</option>
+                                    <option value="gemini">Gemini 通道</option>
+                                </select>
+                                <button type="button" id="resetAccountStatsBtn" class="btn btn-secondary btn-sm">清零当前视图</button>
+                            </div>
+                        </div>
+                        <div id="accountConsumptionSummary" class="consumption-summary-strip"></div>
+                        <div id="accountConsumptionBody">
+                            <div class="empty-dashed">当前筛选下暂无账号消耗记录</div>
+                        </div>
+                    </div>
+
+                    <!-- Quota & Cooldown Distribution Card -->
+                    <div class="panel-card">
+                        <div class="panel-card-header">
+                            <div class="panel-card-title-row">
+                                <h4 class="panel-card-title">账号限额冷却分布</h4>
+                                <span class="panel-card-meta" id="quotaHealthUpdated">（基于最近额度快照）</span>
+                            </div>
+                        </div>
+                        <div class="stats-container stats-4col">
+                            <div class="stat-item normal">
+                                <span class="stat-number" id="quotaLt1h">0</span>
+                                <span class="stat-label">&lt;1 小时</span>
+                            </div>
+                            <div class="stat-item warning">
+                                <span class="stat-number" id="quota1to5h">0</span>
+                                <span class="stat-label">1 ~ 5 小时</span>
+                            </div>
+                            <div class="stat-item danger">
+                                <span class="stat-number" id="quotaGt5h">0</span>
+                                <span class="stat-label">&gt;5 小时</span>
+                            </div>
+                            <div class="stat-item total">
+                                <span class="stat-number" id="quotaLimitedTotal">0</span>
+                                <span class="stat-label">冷却总计</span>
+                            </div>
+                        </div>
+                        <div id="quotaHealthBanner" class="status-banner success">所有账号状态正常，当前无模型冷却</div>
+                        <div id="quotaHealthTableWrap" class="data-table-wrap hidden"></div>
+                    </div>
+
+                    <!-- 24h Hourly Trend Chart -->
+                    <div class="panel-card">
+                        <div class="panel-card-header">
+                            <h4 class="panel-card-title">最近 24 小时调用趋势</h4>
+                            <span class="panel-card-meta">按小时聚合</span>
+                        </div>
+                        <div id="statsHourlyChart" class="stats-chart-canvas">
+                            <div class="empty-state">加载中...</div>
+                        </div>
+                    </div>
+
+                    <!-- Model Breakdown Table -->
+                    <div class="panel-card">
+                        <div class="panel-card-header">
+                            <h4 class="panel-card-title">模型调用与 Token 分布</h4>
+                        </div>
+                        <div id="statsModelsBody">
+                            <div class="empty-dashed">今日暂无模型调用记录</div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- TAB 4: Redacted Live Logs -->
+                <section id="tab-logs" class="tab-panel">
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>网关实时日志（自动脱敏）</h3>
+                                <p class="card-desc">内存中保留最近 400 条网关日志，已自动屏蔽 Bearer Token、OAuth 授权码与代理账密。</p>
+                            </div>
+                            <div class="inline-actions">
+                                <select id="logLevelSelect" class="filter-select" aria-label="日志级别过滤">
+                                    <option value="ALL">全部级别</option>
+                                    <option value="INFO">INFO</option>
+                                    <option value="WARNING">WARNING</option>
+                                    <option value="ERROR">ERROR</option>
+                                </select>
+                                <label class="checkbox-label compact">
+                                    <input type="checkbox" id="logAutoRefresh" />
+                                    <span>自动刷新</span>
+                                </label>
+                                <button type="button" id="refreshLogsBtn" class="btn btn-secondary btn-sm">刷新</button>
+                                <button type="button" id="clearLogsBtn" class="btn btn-danger-soft btn-sm">清空</button>
+                            </div>
+                        </div>
+                        <div id="logsViewport" class="logs-viewport"></div>
+                    </div>
+                </section>
+
+                <!-- TAB 5: Runtime Config, Models & API Quickstart -->
+                <section id="tab-overview" class="tab-panel">
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>提示词清洗与客户端归一（热生效）</h3>
+                                <p class="card-desc">提供编码客户端三轨 WAF 触发词清洗、客户端身份归一与工具描述脱敏，保存后下一条请求立即生效无需重启。</p>
+                            </div>
+                            <div class="header-actions">
+                                <span id="promptSettingsBadge" class="pill neutral">环境默认</span>
+                                <button type="button" id="resetPromptSettingsBtn" class="btn btn-secondary btn-sm">恢复默认</button>
+                                <button type="button" id="savePromptSettingsBtn" class="btn btn-primary btn-sm">保存并立即生效</button>
+                            </div>
+                        </div>
+                        <div class="prompt-settings-grid">
+                            <label class="toggle-tile">
+                                <input type="checkbox" id="psWafRewrite" />
+                                <div>
+                                    <div class="toggle-title">WAF 触发词清理</div>
+                                    <div class="toggle-hint">清理 21 条内置第三方客户端/指令 WAF 规则与 20k 前缀 <code>codemode</code></div>
+                                </div>
+                            </label>
+                            <label class="toggle-tile">
+                                <input type="checkbox" id="psSanitizeTools" />
+                                <div>
+                                    <div class="toggle-title">工具描述与 Schema 脱敏</div>
+                                    <div class="toggle-hint">清洗 MCP 工具及嵌套 JSON Schema 的 <code>description/title</code>，保留工具名与字段键</div>
+                                </div>
+                            </label>
+                        </div>
+                        <div class="form-grid prompt-settings-fields">
+                            <div class="form-field">
+                                <label class="field-label" for="psClientIdentityMode">客户端身份改写模式</label>
+                                <select id="psClientIdentityMode" class="filter-select">
+                                    <option value="rewrite">rewrite — 广谱身份句与竞品词归一为 Antigravity（推荐）</option>
+                                    <option value="off">off — 关闭客户端身份改写</option>
+                                </select>
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="psClientIdentityKeywords">追加客户端关键词（英文逗号分隔）</label>
+                                <input type="text" id="psClientIdentityKeywords" placeholder="例如：MyCLI, CustomAgent" maxlength="4096" />
+                            </div>
+                            <div class="form-field form-field-wide">
+                                <label class="field-label" for="psCustomWafRules">自定义 WAF 规则（可选 JSON 数组，单条最多 1 个内部通配符 <code>*</code>）</label>
+                                <textarea id="psCustomWafRules" class="prompt-rules-textarea" rows="2" maxlength="16384" placeholder='[{"pattern":"*MyTrigger*","replacement":"neutral","scope":"prompt"}]'></textarea>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>API 令牌管理（多密钥鉴权 · 热生效）</h3>
+                                <p class="card-desc">在同一端口与账号池下为不同下游应用或渠道签发独立 API 令牌，支持随时停用或删除，无需暴露主密钥 <code>ACP_API_KEY</code>。</p>
+                            </div>
+                            <span id="apiTokensSummaryBadge" class="pill neutral">0 个子令牌</span>
+                        </div>
+                        <div class="token-create-row">
+                            <input type="text" id="newTokenName" class="token-input" placeholder="令牌备注（如：Claude-Code-Dev）" maxlength="80" />
+                            <input type="text" id="newTokenCustomKey" class="token-input" placeholder="自定义密钥（留空自动生成 sk-acp-...）" maxlength="128" />
+                            <button type="button" id="createApiTokenBtn" class="btn btn-primary btn-sm">新建令牌</button>
+                        </div>
+                        <div class="data-table-wrap">
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>令牌备注</th>
+                                        <th>密钥（点击复制完整值）</th>
+                                        <th>状态</th>
+                                        <th>本次调用</th>
+                                        <th>操作</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="apiTokensTableBody">
+                                    <tr><td colspan="5" class="empty-state">暂无子令牌，当前所有请求使用主密钥鉴权。</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>运行环境与隔离参数</h3>
+                                <p class="card-desc">当前生效的运行时边界参数（敏感密钥与代理凭据均已脱敏）。</p>
+                            </div>
+                            <button type="button" id="refreshOverviewBtn" class="btn btn-secondary btn-sm">刷新总览</button>
+                        </div>
+                        <div id="runtimeGrid" class="kv-grid"></div>
+                    </div>
+
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>可用模型探测</h3>
+                                <p class="card-desc">按需触发 <code>GET /panel/models</code> 从官方 <code>agy acp</code> 拉取当前账号可见的模型目录。</p>
+                            </div>
+                            <button type="button" id="fetchModelsBtn" class="btn btn-primary btn-sm">拉取 / 刷新模型</button>
+                        </div>
+                        <div id="modelsGrid" class="models-grid">
+                            <div class="empty-state">点击右上角按钮按需探测模型（不会在打开面板时自动消耗账号配额）。</div>
+                        </div>
+                    </div>
+
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>New-API / 客户端接入速查（同时兼容根路径与 AGW <code>/antigravity</code> 前缀）</h3>
+                                <p class="card-desc">完整兼容 OpenAI、Anthropic 及 Google Gemini 原生协议（<code>generateContent</code> / <code>streamGenerateContent</code> / <code>countTokens</code>）。</p>
+                            </div>
+                        </div>
+                        <div class="snippet-grid">
+                            <div class="snippet-block">
+                                <div class="snippet-head">
+                                    <span>OpenAI Chat &amp; Models（New-API 渠道）</span>
+                                    <button type="button" class="btn btn-secondary btn-sm" data-copy-target="snippetOpenai">复制</button>
+                                </div>
+                                <pre id="snippetOpenai" class="code-box"></pre>
+                            </div>
+                            <div class="snippet-block">
+                                <div class="snippet-head">
+                                    <span>Anthropic Messages (Claude Code)</span>
+                                    <button type="button" class="btn btn-secondary btn-sm" data-copy-target="snippetAnthropic">复制</button>
+                                </div>
+                                <pre id="snippetAnthropic" class="code-box"></pre>
+                            </div>
+                            <div class="snippet-block snippet-wide">
+                                <div class="snippet-head">
+                                    <span>Google Gemini 原生协议（New-API Gemini 渠道 / google-genai SDK）</span>
+                                    <button type="button" class="btn btn-secondary btn-sm" data-copy-target="snippetGemini">复制</button>
+                                </div>
+                                <pre id="snippetGemini" class="code-box"></pre>
+                            </div>
+                            <div class="snippet-block snippet-wide">
+                                <div class="snippet-head">
+                                    <span>便携账号登录与回调 API（与 AGW 路径一致）</span>
+                                    <button type="button" class="btn btn-secondary btn-sm" data-copy-target="snippetAuthApi">复制</button>
+                                </div>
+                                <pre id="snippetAuthApi" class="code-box"></pre>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+
+            <footer class="app-footer">
+                <span>AGW ACP Reverse Proxy Gateway</span>
+                <span>Official agy acp · Multi-Account Isolated Control Plane</span>
+            </footer>
+        </main>
+    </div>
+
+    <!-- Edit Account Modal -->
+    <div id="editModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
+        <div class="modal-card">
+            <div class="card-header">
+                <h3 id="editModalTitle">编辑账号配置</h3>
+                <button type="button" id="closeEditModalBtn" class="chip-btn">关闭</button>
+            </div>
+            <input type="hidden" id="editAccountId" />
+            <div class="form-field">
+                <label class="field-label" for="editLabelInput">账号备注名</label>
+                <input type="text" id="editLabelInput" maxlength="80" />
+            </div>
+            <div class="form-field">
+                <label class="field-label" for="editProxyInput">专属出口代理（留空保持当前配置不变；填入新代理将重启该账号守护进程）</label>
+                <input type="text" id="editProxyInput" placeholder="http://127.0.0.1:7897（留空保留现有代理）" maxlength="512" />
+            </div>
+            <div class="form-field">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="editClearProxy" />
+                    <span>清除该账号专属代理（恢复继承全局代理或直连）</span>
+                </label>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="cancelEditBtn" class="btn btn-secondary">取消</button>
+                <button type="button" id="saveEditBtn" class="btn btn-primary">保存配置</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Per-Account Message Test Modal -->
+    <div id="testMsgModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="testMsgModalTitle">
+        <div class="modal-card modal-card-wide">
+            <div class="card-header">
+                <div>
+                    <h3 id="testMsgModalTitle">单账号消息测试</h3>
+                    <p id="testMsgAccountMeta" class="card-desc">-</p>
+                </div>
+                <button type="button" id="closeTestMsgModalBtn" class="chip-btn">关闭</button>
+            </div>
+            <input type="hidden" id="testMsgAccountId" />
+
+            <div class="form-grid">
+                <div class="form-field">
+                    <label class="field-label" for="testMsgModelSelect">选择模型</label>
+                    <select id="testMsgModelSelect" class="filter-select test-msg-select"></select>
+                </div>
+                <div class="form-field">
+                    <label class="field-label" for="testMsgModelCustom">自定义模型（可选，填写优先）</label>
+                    <input type="text" id="testMsgModelCustom" placeholder="例如：gemini-4-carbon-low" maxlength="120" />
+                </div>
+                <div class="form-field form-field-wide">
+                    <div class="test-msg-label-row">
+                        <label class="field-label" for="testMsgPromptInput">测试消息内容</label>
+                        <div class="test-msg-presets">
+                            <button type="button" class="chip-btn" data-test-preset="请只回复 OK">快捷：回复 OK</button>
+                            <button type="button" class="chip-btn" data-test-preset="1+1 等于几？只回答数字。">快捷：1+1</button>
+                            <button type="button" class="chip-btn" data-test-preset="用一句话介绍一下你自己。">快捷：自我介绍</button>
+                        </div>
+                    </div>
+                    <textarea id="testMsgPromptInput" class="test-msg-textarea" rows="3" maxlength="4000" placeholder="输入发给该账号的测试消息（Ctrl+Enter 发送）">请只回复 OK</textarea>
+                </div>
+            </div>
+
+            <div class="modal-footer test-msg-actions">
+                <span class="sub-muted">定向通过该账号独立 ACP 进程发送，不走号池轮询（禁用账号也可测试）</span>
+                <div class="test-msg-btns">
+                    <button type="button" id="cancelTestMsgBtn" class="btn btn-secondary">关闭</button>
+                    <button type="button" id="sendTestMsgBtn" class="btn btn-primary">发送测试消息</button>
+                </div>
+            </div>
+
+            <div id="testMsgResultWrap" class="test-msg-result hidden">
+                <div class="test-msg-result-head">
+                    <div class="test-msg-result-badges">
+                        <span id="testMsgStatusPill" class="pill info">测试中</span>
+                        <span id="testMsgLatencyBadge" class="pill neutral">-</span>
+                        <span id="testMsgModelBadge" class="pill neutral">-</span>
+                    </div>
+                    <button type="button" id="copyTestMsgReplyBtn" class="chip-btn hidden">复制回复</button>
+                </div>
+                <div id="testMsgUsageStrip" class="test-msg-usage-strip hidden"></div>
+                <div id="testMsgErrorBox" class="inline-error hidden"></div>
+                <div id="testMsgReplyWrap" class="hidden">
+                    <div class="field-label">模型回复</div>
+                    <pre id="testMsgReplyText" class="code-box test-msg-output"></pre>
+                </div>
+                <details id="testMsgThoughtWrap" class="test-msg-thought hidden">
+                    <summary>查看思考过程</summary>
+                    <pre id="testMsgThoughtText" class="code-box test-msg-output"></pre>
+                </details>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/panel.js?v=acp14-20261203"></script>
+</body>
+</html>
