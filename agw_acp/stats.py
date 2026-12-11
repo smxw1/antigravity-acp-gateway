@@ -606,7 +606,7 @@ class StatsCollector:
 
         self._state_seq: int = 0
         self._dirty: bool = False
-        self._last_save: float = 0.0
+        self._last_save: float = time.monotonic() - self._save_interval
         self._bg_save_task: Optional[asyncio.Task[None]] = None
 
         self._load_sync()

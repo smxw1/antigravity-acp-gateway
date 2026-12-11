@@ -323,9 +323,10 @@ def test_translators_sanitizer_tokens_panel_auth_env_cleanup_and_bump(tmp_path: 
     assert "127.0.0.1" in env_direct["NO_PROXY"]
 
     # resolve_command_argv wraps Windows .cmd/.bat shims via cmd.exe /d /c call (preserves multiple quoted paths with spaces)
-    monkeypatch.setattr(os, "name", "nt")
-    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
-    wrapped = resolve_command_argv([r"C:\Program Files\fake agy\agy.cmd", "acp", "--gemini-dir", r"C:\Users\My User\g"])
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+        wrapped = resolve_command_argv([r"C:\Program Files\fake agy\agy.cmd", "acp", "--gemini-dir", r"C:\Users\My User\g"])
     assert wrapped[:4] == [r"C:\Windows\System32\cmd.exe", "/d", "/c", "call"]
     assert wrapped[4:] == [r"C:\Program Files\fake agy\agy.cmd", "acp", "--gemini-dir", r"C:\Users\My User\g"]
 

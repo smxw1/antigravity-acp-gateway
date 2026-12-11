@@ -1567,7 +1567,8 @@ def test_stats_error_backoff_default_quota_refresh_and_abandoned_new_session(tmp
         raise OSError("disk full")
 
     monkeypatch.setattr("agw_acp.stats.tempfile.mkstemp", _boom)
-    sc._last_save = 0.0
+    import time as _time
+    sc._last_save = _time.monotonic() - 120.0
     sc.record_call(account_id="a", protocol="openai", model="m", ok=True)
     assert calls["n"] == 1
     assert sc._dirty is True
