@@ -17,7 +17,7 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+def _env_int(name: str, default: int, *, minimum: int = 1, maximum: Optional[int] = None) -> int:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -25,7 +25,10 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
         val = int(raw.strip())
     except ValueError:
         return default
-    return max(minimum, val)
+    val = max(minimum, val)
+    if maximum is not None:
+        val = min(maximum, val)
+    return val
 
 
 def _env_float(name: str, default: float, *, minimum: float = 0.01, maximum: Optional[float] = None) -> float:
@@ -166,13 +169,22 @@ class GatewayConfig:
     quota_refresh_min_interval: float = 30.0
 
     # Session, tool-suspension, and resource limits (tuned for 50+ accounts, 100+ concurrency, ~400K ctx / ~30K out)
-    # Cross-turn session reuse mode:
-    # - "off": pure stateless per-turn sessions (0 prefix-hash CPU, 0 IDLE RAM, releases worker immediately on done)
-    # - "memory": keep IDLE sessions warm in RAM for idle_session_ttl seconds for matching multi-turn prefixes
-    # - "resume": release worker RAM immediately on done, resume cross-process from disk via ACP `session/resume` on prefix match
-    session_reuse: str = "memory"
-    idle_session_ttl: float = 180.0
-    tool_wait_timeout: float = 60.0
+    # Cross-turn session reuse & stickiness profile ("standard" | "hybrid" | "pinned"):
+    # - "standard": original lightweight mode (memory reuse, 180s idle TTL, 60s tool wait, sticky off)
+    # - "hybrid": warm RAM reuse first, soft-demoting to disk `session/resume` on idle/pressure, prefer sticky account
+    # - "pinned": single-session resident mode (idle TTL 0 & tool wait 0, guarded by max_idle_sessions / low-mem watermark)
+    session_profile: str = "hybrid"
+    session_reuse: str = "hybrid"  # "off" | "memory" | "resume" | "hybrid"
+    idle_session_ttl: float = 180.0  # 0 = never expire IDLE sessions by wall-clock timer
+    resume_session_ttl: float = 86400.0
+    tool_wait_timeout: float = 300.0  # 0 = disable SUSPENDED_TOOL expiry watchdog
+    account_sticky_mode: str = "prefer"  # "off" | "prefer" | "strict"
+    account_sticky_ttl: float = 86400.0
+    max_idle_sessions: int = 0  # 0 = share max_sessions
+    min_available_memory_mib: int = 512  # 0 = disable Linux MemAvailable soft demotion
+    allow_thought_inplace_switch: bool = True
+    persist_session_index: bool = True
+    retire_on_compaction: bool = True
     # Idle account daemon hibernation: shut down per-account agy chat/tool daemons when 0 sessions remain active.
     account_idle_ttl: float = 120.0
     # Transient cooldown after 429/rate-limit/timeout on multi-account deployments before routing to that account again.
@@ -266,13 +278,58 @@ class GatewayConfig:
         sys_mode = (os.getenv("ACP_SYSTEM_PROMPT_MODE") or "meta_append").strip().lower()
         if sys_mode not in ("prompt_prefix", "meta_append"):
             sys_mode = "meta_append"
-        reuse_mode = (os.getenv("ACP_SESSION_REUSE") or "memory").strip().lower()
-        if reuse_mode in ("false", "0", "none", "disabled"):
+        from .session_policy import SESSION_POLICY_PRESETS, infer_session_profile, SessionPolicySettings
+
+        raw_profile = (os.getenv("ACP_SESSION_PROFILE") or "hybrid").strip().lower()
+        base_policy = SESSION_POLICY_PRESETS.get(raw_profile, SESSION_POLICY_PRESETS["hybrid"])
+
+        raw_reuse = (os.getenv("ACP_SESSION_REUSE") or "").strip().lower()
+        if not raw_reuse:
+            reuse_mode = base_policy.session_reuse
+        elif raw_reuse in ("false", "0", "none", "disabled"):
             reuse_mode = "off"
-        elif reuse_mode in ("true", "1"):
+        elif raw_reuse in ("true", "1"):
             reuse_mode = "memory"
-        elif reuse_mode not in ("off", "memory", "resume"):
-            reuse_mode = "memory"
+        elif raw_reuse in ("off", "memory", "resume", "hybrid"):
+            reuse_mode = raw_reuse
+        else:
+            reuse_mode = base_policy.session_reuse
+
+        raw_sticky = (os.getenv("ACP_ACCOUNT_STICKY_MODE") or "").strip().lower()
+        if not raw_sticky:
+            sticky_mode = base_policy.account_sticky_mode
+        elif raw_sticky in ("0", "false", "no", "none", "disabled", "off"):
+            sticky_mode = "off"
+        elif raw_sticky in ("prefer", "strict"):
+            sticky_mode = raw_sticky
+        else:
+            sticky_mode = base_policy.account_sticky_mode
+
+        eff_idle_ttl = _env_float("ACP_IDLE_SESSION_TTL", base_policy.idle_session_ttl, minimum=0.0, maximum=604800.0)
+        eff_resume_ttl = _env_float("ACP_RESUME_SESSION_TTL", base_policy.resume_session_ttl, minimum=0.0, maximum=2592000.0)
+        eff_tool_wait = _env_float("ACP_TOOL_WAIT_TIMEOUT", base_policy.tool_wait_timeout, minimum=0.0, maximum=86400.0)
+        eff_sticky_ttl = _env_float("ACP_ACCOUNT_STICKY_TTL", base_policy.account_sticky_ttl, minimum=0.0, maximum=2592000.0)
+        eff_max_idle = _env_int("ACP_MAX_IDLE_SESSIONS", base_policy.max_idle_sessions, minimum=0, maximum=10000)
+        eff_min_mem = _env_int("ACP_MIN_AVAILABLE_MEMORY_MIB", base_policy.min_available_memory_mib, minimum=0, maximum=1048576)
+        eff_thought_inplace = _env_bool("ACP_ALLOW_THOUGHT_INPLACE_SWITCH", base_policy.allow_thought_inplace_switch)
+        eff_persist_idx = _env_bool("ACP_PERSIST_SESSION_INDEX", base_policy.persist_session_index)
+        eff_retire_compact = _env_bool("ACP_RETIRE_ON_COMPACTION", base_policy.retire_on_compaction)
+        eff_profile = infer_session_profile(
+            SessionPolicySettings(
+                profile="custom",
+                session_reuse=reuse_mode,
+                idle_session_ttl=eff_idle_ttl,
+                resume_session_ttl=eff_resume_ttl,
+                tool_wait_timeout=eff_tool_wait,
+                account_sticky_mode=sticky_mode,
+                account_sticky_ttl=eff_sticky_ttl,
+                max_idle_sessions=eff_max_idle,
+                min_available_memory_mib=eff_min_mem,
+                allow_thought_inplace_switch=eff_thought_inplace,
+                persist_session_index=eff_persist_idx,
+                retire_on_compaction=eff_retire_compact,
+            )
+        )
 
         raw_max_sessions = (os.getenv("ACP_MAX_SESSIONS") or "").strip().lower()
         if raw_max_sessions == "auto":
@@ -326,9 +383,18 @@ class GatewayConfig:
             quota_user_agent=(os.getenv("ACP_QUOTA_USER_AGENT") or "").strip(),
             quota_timeout=_env_float("ACP_QUOTA_TIMEOUT", 20.0, minimum=2.0, maximum=120.0),
             quota_refresh_min_interval=_env_float("ACP_QUOTA_REFRESH_MIN_INTERVAL", 30.0, minimum=0.0, maximum=3600.0),
+            session_profile=eff_profile,
             session_reuse=reuse_mode,
-            idle_session_ttl=_env_float("ACP_IDLE_SESSION_TTL", 180.0, minimum=5.0),
-            tool_wait_timeout=_env_float("ACP_TOOL_WAIT_TIMEOUT", 60.0, minimum=1.0),
+            idle_session_ttl=eff_idle_ttl,
+            resume_session_ttl=eff_resume_ttl,
+            tool_wait_timeout=eff_tool_wait,
+            account_sticky_mode=sticky_mode,
+            account_sticky_ttl=eff_sticky_ttl,
+            max_idle_sessions=eff_max_idle,
+            min_available_memory_mib=eff_min_mem,
+            allow_thought_inplace_switch=eff_thought_inplace,
+            persist_session_index=eff_persist_idx,
+            retire_on_compaction=eff_retire_compact,
             account_idle_ttl=_env_float("ACP_ACCOUNT_IDLE_TTL", 120.0, minimum=0.0),
             account_cooldown_seconds=_env_float("ACP_ACCOUNT_COOLDOWN_SECONDS", 60.0, minimum=0.0, maximum=3600.0),
             oneshot_tool_names=_env_csv_tuple("ACP_ONESHOT_TOOL_NAMES", ()),

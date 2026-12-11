@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AGW ACP 控制台</title>
-    <link rel="stylesheet" href="/static/panel.css?v=acp14-20261203" />
+    <link rel="stylesheet" href="/static/panel.css?v=acp15-20261211" />
 </head>
 <body>
     <!-- Toast Container -->
@@ -92,7 +92,7 @@ export ACP_PANEL_PASSWORD="面板密码"</div>
                     </div>
                 </div>
                 <div class="sidebar-version-bar">
-                    <span class="version-mono" id="sidebarVersion">v0.2.0</span>
+                    <span class="version-mono" id="sidebarVersion">v0.3.0</span>
                     <span class="version-pill">Official ACP</span>
                 </div>
             </div>
@@ -449,6 +449,93 @@ export ACP_PANEL_PASSWORD="面板密码"</div>
                     <div class="panel-card">
                         <div class="card-header">
                             <div>
+                                <h3>会话缓存与固定模式（热切换）</h3>
+                                <p class="card-desc">在标准轻量、均衡两级缓存（<code>memory &rarr; session/resume</code>）与固定单会话不关闭（<code>TTL = 0</code>）之间随时一键切换，保存后下一条请求立即生效无需重启。客户端压缩历史时会自动淘汰旧膨胀会话并在同粘性账号重建，避免重复计费。</p>
+                            </div>
+                            <div class="header-actions">
+                                <span id="sessionPolicyBadge" class="pill neutral">均衡缓存</span>
+                                <button type="button" id="flushIdleSessionsBtn" class="btn btn-secondary btn-sm">释放空闲会话</button>
+                                <button type="button" id="resetSessionSettingsBtn" class="btn btn-secondary btn-sm">恢复默认</button>
+                                <button type="button" id="saveSessionSettingsBtn" class="btn btn-primary btn-sm">保存并立即生效</button>
+                            </div>
+                        </div>
+                        <div class="session-preset-bar">
+                            <button type="button" id="spPresetStandardBtn" class="chip-btn" data-session-preset="standard">标准原版 (standard)</button>
+                            <button type="button" id="spPresetHybridBtn" class="chip-btn" data-session-preset="hybrid">均衡缓存 (hybrid · 推荐)</button>
+                            <button type="button" id="spPresetPinnedBtn" class="chip-btn" data-session-preset="pinned">固定单会话不关闭 (pinned)</button>
+                            <span id="sessionCacheStatsLine" class="muted-copy session-cache-stats">热命中 0 · 恢复 0 · 粘性同号 0 · 冷建 0 · 压缩退休 0</span>
+                        </div>
+                        <div class="form-grid prompt-settings-fields">
+                            <div class="form-field">
+                                <label class="field-label" for="sessionReuseSelect">会话复用模式</label>
+                                <select id="sessionReuseSelect" class="filter-select">
+                                    <option value="hybrid">hybrid — 热内存优先，到期/低内存降级磁盘 resume</option>
+                                    <option value="memory">memory — 仅热内存保活，到期释放</option>
+                                    <option value="resume">resume — 轮末释放内存，按需磁盘 resume</option>
+                                    <option value="off">off — 纯无状态，每轮新建并关闭</option>
+                                </select>
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="accountStickyModeSelect">多轮账号粘性</label>
+                                <select id="accountStickyModeSelect" class="filter-select">
+                                    <option value="prefer">prefer — 第 2 轮起优先钉原号，限流/封号可切号</option>
+                                    <option value="strict">strict — 严格钉原号，仅封号/禁用时切号</option>
+                                    <option value="off">off — 关闭账号粘性，自由轮询</option>
+                                </select>
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="idleSessionTtlInput">空闲保活 TTL（秒，0 = 不超时关闭）</label>
+                                <input type="number" id="idleSessionTtlInput" min="0" max="604800" step="1" />
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="resumeSessionTtlInput">磁盘恢复索引 TTL（秒）</label>
+                                <input type="number" id="resumeSessionTtlInput" min="0" max="2592000" step="60" />
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="toolWaitTimeoutInput">挂起工具等待超时（秒，0 = 不超时强杀）</label>
+                                <input type="number" id="toolWaitTimeoutInput" min="0" max="86400" step="10" />
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="accountStickyTtlInput">账号粘性 TTL（秒）</label>
+                                <input type="number" id="accountStickyTtlInput" min="0" max="2592000" step="60" />
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="maxIdleSessionsInput">最大常驻 IDLE 数（0 = 跟随总上限）</label>
+                                <input type="number" id="maxIdleSessionsInput" min="0" max="10000" step="1" />
+                            </div>
+                            <div class="form-field">
+                                <label class="field-label" for="minAvailMemMibInput">低内存软降级水位（MiB，0 = 关闭）</label>
+                                <input type="number" id="minAvailMemMibInput" min="0" max="1048576" step="64" />
+                            </div>
+                        </div>
+                        <div class="prompt-settings-grid session-toggle-grid">
+                            <label class="toggle-tile">
+                                <input type="checkbox" id="allowThoughtInplaceChk" />
+                                <div>
+                                    <div class="toggle-title">思考档位原地热切</div>
+                                    <div class="toggle-hint">中途切换 <code>low / medium / high</code> 时原地 <code>set_config_option</code>，不重建会话</div>
+                                </div>
+                            </label>
+                            <label class="toggle-tile">
+                                <input type="checkbox" id="persistSessionIndexChk" />
+                                <div>
+                                    <div class="toggle-title">零明文持久化会话索引</div>
+                                    <div class="toggle-hint">将哈希与粘性映射保存到 <code>session_index.json</code>，重启后继续命中（不含对话内容）</div>
+                                </div>
+                            </label>
+                            <label class="toggle-tile">
+                                <input type="checkbox" id="retireOnCompactionChk" />
+                                <div>
+                                    <div class="toggle-title">压缩会话自动淘汰旧槽位</div>
+                                    <div class="toggle-hint">检测到客户端 <code>/compact</code> 导致历史大幅缩短时关闭旧 IDLE 会话并在同号重建</div>
+                                </div>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="panel-card">
+                        <div class="card-header">
+                            <div>
                                 <h3>提示词清洗与客户端归一（热生效）</h3>
                                 <p class="card-desc">提供编码客户端三轨 WAF 触发词清洗、客户端身份归一与工具描述脱敏，保存后下一条请求立即生效无需重启。</p>
                             </div>
@@ -690,6 +777,6 @@ export ACP_PANEL_PASSWORD="面板密码"</div>
         </div>
     </div>
 
-    <script src="/static/panel.js?v=acp14-20261203"></script>
+    <script src="/static/panel.js?v=acp15-20261211"></script>
 </body>
 </html>

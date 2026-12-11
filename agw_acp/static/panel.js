@@ -25,6 +25,10 @@
         promptSettingsLoaded: false,
         promptSettingsDirty: false,
         promptSettingsBusy: false,
+        sessionSettingsLoaded: false,
+        sessionSettingsDirty: false,
+        sessionSettingsBusy: false,
+        sessionPolicyPresets: null,
         cachedModels: [],
         testMsgSeq: 0,
         testMsgAbort: null,
@@ -1970,6 +1974,202 @@
         }
     }
 
+    const SESSION_POLICY_INPUT_IDS = [
+        "sessionReuseSelect",
+        "accountStickyModeSelect",
+        "idleSessionTtlInput",
+        "resumeSessionTtlInput",
+        "toolWaitTimeoutInput",
+        "accountStickyTtlInput",
+        "maxIdleSessionsInput",
+        "minAvailMemMibInput",
+        "allowThoughtInplaceChk",
+        "persistSessionIndexChk",
+        "retireOnCompactionChk",
+    ];
+
+    const SESSION_PROFILE_LABELS = {
+        standard: ["标准原版", "neutral"],
+        hybrid: ["均衡缓存", "info"],
+        pinned: ["固定单会话", "success"],
+        custom: ["自定义", "warn"],
+    };
+
+    function setSessionSettingsBusy(busy) {
+        state.sessionSettingsBusy = busy;
+        [
+            "saveSessionSettingsBtn",
+            "resetSessionSettingsBtn",
+            "flushIdleSessionsBtn",
+            "spPresetStandardBtn",
+            "spPresetHybridBtn",
+            "spPresetPinnedBtn",
+        ].forEach((id) => {
+            const el = $(id);
+            if (el) el.disabled = busy;
+        });
+    }
+
+    function renderSessionCacheStats(sess) {
+        const line = $("sessionCacheStatsLine");
+        if (!line || !sess) return;
+        const c = sess.cache || {};
+        line.textContent =
+            "热命中 " + (c.mem_hit || 0) +
+            " · 恢复 " + (c.resume_hit || 0) +
+            " · 粘性同号 " + (c.sticky_cold_hit || 0) +
+            " · 冷建 " + (c.cold_miss || 0) +
+            " · 压缩退休 " + (c.compaction_retired || 0) +
+            " | IDLE " + (sess.idle || 0) +
+            " · 可恢复 " + (sess.resumable_refs || 0) +
+            " · 粘性 " + (sess.sticky_bindings || 0);
+    }
+
+    function applySessionPolicyToInputs(s) {
+        if ($("sessionReuseSelect")) $("sessionReuseSelect").value = s.session_reuse || "hybrid";
+        if ($("accountStickyModeSelect")) $("accountStickyModeSelect").value = s.account_sticky_mode || "prefer";
+        if ($("idleSessionTtlInput")) $("idleSessionTtlInput").value = String(s.idle_session_ttl ?? 180);
+        if ($("resumeSessionTtlInput")) $("resumeSessionTtlInput").value = String(s.resume_session_ttl ?? 86400);
+        if ($("toolWaitTimeoutInput")) $("toolWaitTimeoutInput").value = String(s.tool_wait_timeout ?? 300);
+        if ($("accountStickyTtlInput")) $("accountStickyTtlInput").value = String(s.account_sticky_ttl ?? 86400);
+        if ($("maxIdleSessionsInput")) $("maxIdleSessionsInput").value = String(s.max_idle_sessions ?? 0);
+        if ($("minAvailMemMibInput")) $("minAvailMemMibInput").value = String(s.min_available_memory_mib ?? 512);
+        if ($("allowThoughtInplaceChk")) $("allowThoughtInplaceChk").checked = Boolean(s.allow_thought_inplace_switch);
+        if ($("persistSessionIndexChk")) $("persistSessionIndexChk").checked = Boolean(s.persist_session_index);
+        if ($("retireOnCompactionChk")) $("retireOnCompactionChk").checked = Boolean(s.retire_on_compaction);
+    }
+
+    function renderSessionSettings(data, force) {
+        if (data && data.presets) state.sessionPolicyPresets = data.presets;
+        if (data && data.sessions) renderSessionCacheStats(data.sessions);
+        if (!force && (state.sessionSettingsDirty || state.sessionSettingsBusy)) return;
+        const s = (data && data.settings) || {};
+        applySessionPolicyToInputs(s);
+        state.sessionSettingsLoaded = true;
+        state.sessionSettingsDirty = false;
+        const prof = s.profile || "custom";
+        const badge = $("sessionPolicyBadge");
+        if (badge) {
+            const pair = SESSION_PROFILE_LABELS[prof] || ["自定义", "neutral"];
+            const suffix = data && data.has_override ? " · 热配置" : " · 默认";
+            badge.textContent = pair[0] + suffix;
+            badge.className = "pill " + pair[1];
+        }
+        [
+            ["spPresetStandardBtn", "standard"],
+            ["spPresetHybridBtn", "hybrid"],
+            ["spPresetPinnedBtn", "pinned"],
+        ].forEach(([id, key]) => {
+            const btn = $(id);
+            if (btn) btn.classList.toggle("active", prof === key);
+        });
+    }
+
+    async function handleSelectSessionPreset(presetName) {
+        if (state.sessionSettingsBusy) return;
+        setSessionSettingsBusy(true);
+        try {
+            const data = await apiFetch("/panel/session-settings", {
+                method: "PUT",
+                body: { profile: presetName },
+            });
+            renderSessionSettings(data, true);
+            const label = (SESSION_PROFILE_LABELS[presetName] && SESSION_PROFILE_LABELS[presetName][0]) || presetName;
+            showToast("已切换会话模式为「" + label + "」并立即生效", "success");
+            loadOverview();
+        } catch (err) {
+            showToast("切换会话模式失败: " + err.message, "error");
+        } finally {
+            setSessionSettingsBusy(false);
+        }
+    }
+
+    async function handleSaveSessionSettings() {
+        if (state.sessionSettingsBusy) return;
+        if (!state.sessionSettingsLoaded) {
+            showToast("会话缓存策略尚未加载完成，请先刷新总览", "error");
+            return;
+        }
+        const readRequiredNumber = (id, label) => {
+            const el = $(id);
+            const raw = el ? String(el.value).trim() : "";
+            if (!raw) {
+                throw new Error(label + " 不能为空");
+            }
+            const parsed = Number(raw);
+            if (!Number.isFinite(parsed)) {
+                throw new Error(label + " 必须是有效数字");
+            }
+            return parsed;
+        };
+        const btn = $("saveSessionSettingsBtn");
+        setSessionSettingsBusy(true);
+        if (btn) btn.textContent = "保存中...";
+        try {
+            const payload = {
+                profile: "custom",
+                session_reuse: $("sessionReuseSelect").value,
+                account_sticky_mode: $("accountStickyModeSelect").value,
+                idle_session_ttl: readRequiredNumber("idleSessionTtlInput", "IDLE 驻留 TTL"),
+                resume_session_ttl: readRequiredNumber("resumeSessionTtlInput", "磁盘 Resume TTL"),
+                tool_wait_timeout: readRequiredNumber("toolWaitTimeoutInput", "工具挂起超时"),
+                account_sticky_ttl: readRequiredNumber("accountStickyTtlInput", "账号粘性 TTL"),
+                max_idle_sessions: readRequiredNumber("maxIdleSessionsInput", "最大 IDLE 驻留数"),
+                min_available_memory_mib: readRequiredNumber("minAvailMemMibInput", "低内存软降级水位"),
+                allow_thought_inplace_switch: $("allowThoughtInplaceChk").checked,
+                persist_session_index: $("persistSessionIndexChk").checked,
+                retire_on_compaction: $("retireOnCompactionChk").checked,
+            };
+            const data = await apiFetch("/panel/session-settings", {
+                method: "PUT",
+                body: payload,
+            });
+            renderSessionSettings(data, true);
+            showToast("会话缓存策略已保存并立即生效", "success");
+            loadOverview();
+        } catch (err) {
+            showToast("保存会话策略失败: " + err.message, "error");
+        } finally {
+            setSessionSettingsBusy(false);
+            if (btn) btn.textContent = "保存并立即生效";
+        }
+    }
+
+    async function handleResetSessionSettings() {
+        if (state.sessionSettingsBusy) return;
+        if (!window.confirm("确定将会话缓存与固定模式恢复为环境变量默认值吗？")) return;
+        setSessionSettingsBusy(true);
+        try {
+            const data = await apiFetch("/panel/session-settings/reset", { method: "POST" });
+            renderSessionSettings(data, true);
+            showToast("已恢复会话策略默认配置", "info");
+            loadOverview();
+        } catch (err) {
+            showToast("恢复默认失败: " + err.message, "error");
+        } finally {
+            setSessionSettingsBusy(false);
+        }
+    }
+
+    async function handleFlushIdleSessions() {
+        if (state.sessionSettingsBusy) return;
+        setSessionSettingsBusy(true);
+        try {
+            const data = await apiFetch("/panel/sessions/flush-idle", {
+                method: "POST",
+                body: { include_resumable: false, include_sticky: false },
+            });
+            if (data && data.sessions) renderSessionCacheStats(data.sessions);
+            const cnt = (data && data.flushed && data.flushed.closed_idle) || 0;
+            showToast("已释放 " + cnt + " 个空闲 IDLE 会话（运行中/挂起工具会话不受影响）", "info");
+            loadOverview();
+        } catch (err) {
+            showToast("释放空闲会话失败: " + err.message, "error");
+        } finally {
+            setSessionSettingsBusy(false);
+        }
+    }
+
     function renderApiTokens(data) {
         const tbody = $("apiTokensTableBody");
         const badge = $("apiTokensSummaryBadge");
@@ -2119,9 +2319,10 @@
     async function loadOverview() {
         const seq = ++state.overviewSeq;
         try {
-            const [ovRes, psRes, tokRes] = await Promise.allSettled([
+            const [ovRes, psRes, spRes, tokRes] = await Promise.allSettled([
                 apiFetch("/panel/overview"),
                 apiFetch("/panel/prompt-settings"),
+                apiFetch("/panel/session-settings"),
                 apiFetch("/panel/tokens"),
             ]);
             if (seq !== state.overviewSeq) return;
@@ -2129,6 +2330,11 @@
                 renderPromptSettings(psRes.value, false);
             } else {
                 showToast("加载提示词清理配置失败: " + psRes.reason.message, "error");
+            }
+            if (spRes.status === "fulfilled") {
+                renderSessionSettings(spRes.value, false);
+            } else {
+                showToast("加载会话缓存策略失败: " + spRes.reason.message, "error");
             }
             if (tokRes.status === "fulfilled") {
                 renderApiTokens(tokRes.value);
@@ -2149,7 +2355,7 @@
                 ["监听地址", (rt.host || "-") + ":" + (rt.port || "-")],
                 ["账号池模式", (data.accounts && data.accounts.mode) || "default_single"],
                 ["活跃会话 (运行/挂起/空闲)", (s.running || 0) + " / " + (s.suspended_tool || 0) + " / " + (s.idle || 0)],
-                ["会话复用模式", rt.session_reuse || "memory"],
+                ["会话复用模式", rt.session_reuse || "hybrid"],
                 ["WAF 清洗 / 身份改写", (rt.waf_rewrite_enabled ? "开启" : "关闭") + " / " + (rt.client_identity_mode || "rewrite")],
                 ["工具描述脱敏", rt.sanitize_tools_description ? "开启" : "关闭"],
                 ["管理子令牌数", Number(rt.api_tokens_count || 0) + " 个"],
@@ -2419,7 +2625,32 @@
             if (!state.promptSettingsBusy) {
                 state.promptSettingsDirty = false;
             }
+            if (!state.sessionSettingsBusy) {
+                state.sessionSettingsDirty = false;
+            }
             loadOverview();
+        });
+        if ($("saveSessionSettingsBtn")) $("saveSessionSettingsBtn").addEventListener("click", handleSaveSessionSettings);
+        if ($("resetSessionSettingsBtn")) $("resetSessionSettingsBtn").addEventListener("click", handleResetSessionSettings);
+        if ($("flushIdleSessionsBtn")) $("flushIdleSessionsBtn").addEventListener("click", handleFlushIdleSessions);
+        [
+            ["spPresetStandardBtn", "standard"],
+            ["spPresetHybridBtn", "hybrid"],
+            ["spPresetPinnedBtn", "pinned"],
+        ].forEach(([id, preset]) => {
+            const btn = $(id);
+            if (btn) btn.addEventListener("click", () => handleSelectSessionPreset(preset));
+        });
+        SESSION_POLICY_INPUT_IDS.forEach((id) => {
+            const el = $(id);
+            if (!el) return;
+            const markDirty = () => {
+                state.sessionSettingsDirty = true;
+            };
+            el.addEventListener("change", markDirty);
+            if (el.tagName === "INPUT" && el.type === "number") {
+                el.addEventListener("input", markDirty);
+            }
         });
         if ($("savePromptSettingsBtn")) $("savePromptSettingsBtn").addEventListener("click", handleSavePromptSettings);
         if ($("resetPromptSettingsBtn")) $("resetPromptSettingsBtn").addEventListener("click", handleResetPromptSettings);

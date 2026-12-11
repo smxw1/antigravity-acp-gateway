@@ -7,8 +7,11 @@ import collections
 import hashlib
 import json
 import logging
+import math
+import os
 import pathlib
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Set, Tuple
@@ -17,7 +20,13 @@ import anyio
 
 from .account_manager import AccountManager, DEFAULT_ACCOUNT_ID, is_account_disabled_error_text
 from .acp_process import AcpProcess, AcpProcessError, AcpProcessPool, NotifyDeque
-from .config import GatewayConfig
+from .config import GatewayConfig, compute_recommended_max_sessions
+from .session_policy import (
+    SessionPolicySettings,
+    SessionPolicyStore,
+    prompt_settings_digest,
+    session_policy_from_config,
+)
 from .prompt_sanitizer import (
     PromptProtectionSettings,
     PromptSettingsStore,
@@ -537,6 +546,21 @@ class ActiveTurnState:
 
 
 @dataclass(frozen=True)
+class _StickyAccountBinding:
+    """Zero-plaintext tenant-scoped mapping from conversation root key to its pinned account."""
+
+    account_id: str
+    explicit: bool
+    last_session_id: str
+    last_msg_count: int
+    last_text_chars: int
+    last_has_tools: bool
+    last_system_hash: str
+    api_token_id: str = ""
+    updated_at_wall: float = field(default_factory=time.time)
+
+
+@dataclass(frozen=True)
 class _ResumableSessionRef:
     """Zero-RAM disk reference for cross-process `session/resume` reuse mode."""
 
@@ -552,8 +576,37 @@ class _ResumableSessionRef:
     last_transcript_step_index: int
     last_transcript_byte_offset: int
     prompt_settings: Optional[PromptProtectionSettings] = None
+    prompt_settings_digest: str = ""
     api_token_id: str = ""
+    conv_root_key: str = ""
+    msg_count: int = 0
+    text_chars: int = 0
+    system_hash: str = ""
     created_at: float = field(default_factory=time.monotonic)
+    created_at_wall: float = field(default_factory=time.time)
+
+
+def _resolve_target_thought(
+    requested: Optional[str],
+    valid_thoughts: Optional[Set[str]],
+) -> Optional[str]:
+    target = requested
+    if not target:
+        return None
+    if target in ("none", "minimal"):
+        target = "low"
+    if valid_thoughts is not None:
+        if not valid_thoughts:
+            return None
+        if target not in valid_thoughts:
+            if target in ("xhigh", "max") and "high" in valid_thoughts:
+                return "high"
+            if "medium" in valid_thoughts:
+                return "medium"
+            if "low" in valid_thoughts:
+                return "low"
+            return None
+    return target
 
 
 @dataclass
@@ -573,15 +626,26 @@ class ManagedSession:
     tool_choice_name: str = ""
     account_id: str = DEFAULT_ACCOUNT_ID
     account_state_epoch: Optional[int] = None
+    account_mgr_epoch: int = 0
     mcp_route: Optional[RegisteredMcpRoute] = None
     state: str = "IDLE"  # "IDLE" | "RUNNING" | "SUSPENDED_TOOL" | "CLOSED"
+    state_seq: int = 0
     history_hash: Optional[str] = None
     last_used: float = field(default_factory=time.monotonic)
     last_transcript_step_index: int = -1
     last_transcript_byte_offset: int = 0
     fresh_offload_flags: Optional[Tuple[bool, bool]] = None
     prompt_settings: Optional[PromptProtectionSettings] = None
+    prompt_settings_digest: str = ""
     api_token_id: str = ""
+    conv_root_key: str = ""
+    conv_root_explicit: bool = False
+    msg_count: int = 0
+    text_chars: int = 0
+    system_hash: str = ""
+    model_opt_id: str = "model"
+    thought_opt_id: str = "thought_level"
+    valid_thoughts: Optional[Set[str]] = None
     active_turn: Optional[ActiveTurnState] = None
     suspended_calls: Dict[str, PendingToolCall] = field(default_factory=dict)
     suspended_order: Tuple[str, ...] = ()
@@ -601,6 +665,7 @@ class SessionManager:
         *,
         account_manager: Optional[AccountManager] = None,
         prompt_settings: Optional[PromptSettingsStore] = None,
+        session_policy: Optional[SessionPolicyStore] = None,
     ):
         self.config = config
         self.pool = pool
@@ -616,17 +681,41 @@ class SessionManager:
             )
             prompt_settings = PromptSettingsStore(defaults, file_path=None)
         self.prompt_settings = prompt_settings
+        if session_policy is None:
+            session_policy = SessionPolicyStore(session_policy_from_config(config), file_path=None)
+        self.session_policy = session_policy
 
         self._sessions: Dict[str, ManagedSession] = {}
         self._creating_sessions: int = 0
         self._creating_counts: Dict[str, int] = {}
         self._idle_by_history: Dict[str, str] = {}
         self._resumable_by_history: "collections.OrderedDict[str, _ResumableSessionRef]" = collections.OrderedDict()
+        self._sticky_by_root: "collections.OrderedDict[str, _StickyAccountBinding]" = collections.OrderedDict()
         self._suspended_by_call_id: Dict[str, str] = {}
         self._stopped: bool = False
         self._account_epochs: Dict[str, int] = {}
+        self._resumable_gen: int = 0
+        self._retired_session_ids: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+        self._pending_demotions: Dict[str, Tuple[str, int, int, _ResumableSessionRef]] = {}
         self._meta_lock = asyncio.Lock()
+        self._index_io_lock = asyncio.Lock()
         self._models_lock = asyncio.Lock()
+        self._index_path: pathlib.Path = config.data_dir / "session_index.json"
+        self._index_flush_task: Optional[asyncio.Task[None]] = None
+        self._index_dirty: bool = False
+        self._cache_stats: Dict[str, int] = {
+            "mem_hit": 0,
+            "resume_hit": 0,
+            "sticky_cold_hit": 0,
+            "cold_miss": 0,
+            "thought_inplace_switches": 0,
+            "demoted_to_resume": 0,
+            "compaction_retired": 0,
+            "evicted_lru": 0,
+            "evicted_low_mem": 0,
+            "manual_flushed": 0,
+        }
+        self._miss_reasons: Dict[str, int] = {}
 
         self._cached_models: List[Dict[str, Any]] = []
         self._models_fetched_at: float = 0.0
@@ -796,17 +885,424 @@ class SessionManager:
             )
         return san_req, stats
 
+    def _current_session_policy(self) -> SessionPolicySettings:
+        return self.session_policy.get()
+
+    @staticmethod
+    def _mcp_safety_timeout(policy: SessionPolicySettings) -> float:
+        if policy.tool_wait_timeout <= 0:
+            return 86400.0
+        return max(policy.tool_wait_timeout * 4.0, 600.0)
+
+    def _effective_resume_ttl(self, policy: SessionPolicySettings) -> float:
+        ttl = max(0.0, float(policy.resume_session_ttl))
+        if self.config.cleanup_retention_days > 0:
+            ttl = min(ttl, float(self.config.cleanup_retention_days) * 86400.0)
+        return ttl
+
+    def _get_available_memory_mib(self) -> Optional[int]:
+        _, avail_mb = compute_recommended_max_sessions(self.config.max_sessions)
+        return avail_mb
+
+    def _bump_miss_reason(self, reason: str) -> None:
+        if not reason:
+            return
+        if len(self._miss_reasons) >= 32 and reason not in self._miss_reasons:
+            return
+        self._miss_reasons[reason] = self._miss_reasons.get(reason, 0) + 1
+
+    @staticmethod
+    def _binding_root_key_for_save(req: CanonicalRequest) -> Tuple[str, bool]:
+        """Compute root key for binding after a successful Turn 1+ (includes single-user Turn 1 for Turn 2 pickup)."""
+        root_key, is_exp = req.conversation_root_key()
+        if root_key:
+            return root_key, is_exp
+        if len(req.messages) == 1 and req.messages[0].role == "user":
+            padded = replace(req, messages=(req.messages[0], CanonicalMessage(role="assistant", text="")))
+            return padded.conversation_root_key()
+        return "", False
+
+    def _build_resumable_ref_locked(self, sess: ManagedSession) -> _ResumableSessionRef:
+        p_digest = sess.prompt_settings_digest or prompt_settings_digest(sess.prompt_settings)
+        return _ResumableSessionRef(
+            session_id=sess.session_id,
+            account_id=sess.account_id,
+            model=sess.model,
+            thought_level=sess.thought_level,
+            requested_thought_level=sess.requested_thought_level,
+            has_tools=sess.has_tools,
+            tools_fingerprint=sess.tools_fingerprint,
+            tool_choice_mode=sess.tool_choice_mode,
+            tool_choice_name=sess.tool_choice_name,
+            last_transcript_step_index=sess.last_transcript_step_index,
+            last_transcript_byte_offset=sess.last_transcript_byte_offset,
+            prompt_settings=sess.prompt_settings,
+            prompt_settings_digest=p_digest,
+            api_token_id=sess.api_token_id,
+            conv_root_key=sess.conv_root_key,
+            msg_count=sess.msg_count,
+            text_chars=sess.text_chars,
+            system_hash=sess.system_hash,
+            created_at=time.monotonic(),
+            created_at_wall=time.time(),
+        )
+
+    def _snapshot_index_payload_locked(self) -> Dict[str, Any]:
+        policy = self._current_session_policy()
+        now_wall = time.time()
+        res_ttl = self._effective_resume_ttl(policy)
+        sticky_ttl = max(0.0, float(policy.account_sticky_ttl))
+        res_items: List[Dict[str, Any]] = []
+        if res_ttl > 0:
+            for hk, ref in self._resumable_by_history.items():
+                if not math.isfinite(ref.created_at_wall) or (now_wall - ref.created_at_wall) > res_ttl:
+                    continue
+                res_items.append(
+                    {
+                        "history_key": hk,
+                        "session_id": ref.session_id,
+                        "account_id": ref.account_id,
+                        "model": ref.model,
+                        "thought_level": ref.thought_level,
+                        "requested_thought_level": ref.requested_thought_level,
+                        "has_tools": ref.has_tools,
+                        "tools_fingerprint": ref.tools_fingerprint,
+                        "tool_choice_mode": ref.tool_choice_mode,
+                        "tool_choice_name": ref.tool_choice_name,
+                        "last_transcript_step_index": ref.last_transcript_step_index,
+                        "last_transcript_byte_offset": ref.last_transcript_byte_offset,
+                        "prompt_settings_digest": ref.prompt_settings_digest or prompt_settings_digest(ref.prompt_settings),
+                        "api_token_id": ref.api_token_id,
+                        "conv_root_key": ref.conv_root_key,
+                        "msg_count": ref.msg_count,
+                        "text_chars": ref.text_chars,
+                        "system_hash": ref.system_hash,
+                        "created_at_wall": ref.created_at_wall,
+                    }
+                )
+        sticky_items: List[Dict[str, Any]] = []
+        if policy.account_sticky_mode != "off" and sticky_ttl > 0:
+            for rk, b in self._sticky_by_root.items():
+                if not math.isfinite(b.updated_at_wall) or (now_wall - b.updated_at_wall) > sticky_ttl:
+                    continue
+                sticky_items.append(
+                    {
+                        "root_key": rk,
+                        "account_id": b.account_id,
+                        "explicit": b.explicit,
+                        "last_session_id": b.last_session_id,
+                        "last_msg_count": b.last_msg_count,
+                        "last_text_chars": b.last_text_chars,
+                        "last_has_tools": b.last_has_tools,
+                        "last_system_hash": b.last_system_hash,
+                        "api_token_id": b.api_token_id,
+                        "updated_at_wall": b.updated_at_wall,
+                    }
+                )
+        return {"version": 1, "saved_at_wall": now_wall, "resumable": res_items, "sticky": sticky_items}
+
+    @staticmethod
+    def _write_index_file_sync(path: pathlib.Path, payload: Dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        fd, tmp_name = tempfile.mkstemp(prefix=".session_index-", suffix=".tmp", dir=str(path.parent))
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(blob)
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    async def _write_index_serialized(self, payload: Dict[str, Any]) -> None:
+        """Serialize atomic `session_index.json` writes so shutdown never races an in-flight flush thread."""
+        with anyio.CancelScope(shield=True):
+            async with self._index_io_lock:
+                await asyncio.to_thread(self._write_index_file_sync, self._index_path, payload)
+
+    def _mark_session_retired_locked(self, session_id: str) -> None:
+        if not session_id:
+            return
+        self._retired_session_ids[session_id] = None
+        self._retired_session_ids.move_to_end(session_id)
+        self._pending_demotions.pop(session_id, None)
+        while len(self._retired_session_ids) > 512:
+            self._retired_session_ids.popitem(last=False)
+
+    def _publish_demoted_ref_locked(
+        self,
+        history_key: str,
+        ref: _ResumableSessionRef,
+        *,
+        acct_epoch: int,
+        orig_gen: int,
+        increment_demoted: bool,
+    ) -> bool:
+        self._pending_demotions.pop(ref.session_id, None)
+        cur_policy = self._current_session_policy()
+        if (
+            self._stopped
+            or not history_key
+            or self._account_epochs.get(ref.account_id, 0) != acct_epoch
+            or self._resumable_gen != orig_gen
+            or ref.session_id in self._retired_session_ids
+            or cur_policy.session_reuse not in ("resume", "hybrid")
+            or self._effective_resume_ttl(cur_policy) <= 0
+            or history_key in self._resumable_by_history
+        ):
+            return False
+        self._resumable_by_history[history_key] = ref
+        self._resumable_by_history.move_to_end(history_key)
+        cap_res = max(256, int(self.config.max_sessions) * 4)
+        while len(self._resumable_by_history) > cap_res:
+            self._resumable_by_history.popitem(last=False)
+        if increment_demoted:
+            self._cache_stats["demoted_to_resume"] += 1
+        self._schedule_index_flush_locked()
+        return True
+
+    def _schedule_index_flush_locked(self) -> None:
+        if self._stopped or not self._current_session_policy().persist_session_index:
+            return
+        self._index_dirty = True
+        if self._index_flush_task is not None and not self._index_flush_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._index_flush_task = loop.create_task(self._debounced_index_flush(), name="acp-session-index-flush")
+
+    async def _debounced_index_flush(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(1.5)
+                async with self._meta_lock:
+                    if self._stopped or not self._index_dirty:
+                        return
+                    if not self._current_session_policy().persist_session_index:
+                        self._index_dirty = False
+                        return
+                    self._index_dirty = False
+                    payload = self._snapshot_index_payload_locked()
+                try:
+                    await self._write_index_serialized(payload)
+                except OSError as exc:
+                    async with self._meta_lock:
+                        if not self._stopped:
+                            self._index_dirty = True
+                    log.debug("Failed to flush session_index.json: %s", exc)
+                    return
+                async with self._meta_lock:
+                    if self._stopped or not self._index_dirty:
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("Failed to flush session_index.json: %s", exc)
+
+    def _load_session_index_sync(self) -> None:
+        policy = self._current_session_policy()
+        if not policy.persist_session_index or not self._index_path.is_file():
+            return
+        try:
+            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Ignoring corrupt session_index.json: %s", exc)
+            return
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return
+        ready_ids: Optional[Set[str]] = None
+        if self.account_manager is not None:
+            ready_ids = self.account_manager.ready_account_ids_snapshot()
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        res_ttl = self._effective_resume_ttl(policy)
+        sticky_ttl = max(0.0, float(policy.account_sticky_ttl))
+        cap_res = max(256, int(self.config.max_sessions) * 4)
+        cap_sticky = max(512, int(self.config.max_sessions) * 8)
+        loaded_res = 0
+        loaded_sticky = 0
+        raw_res = raw.get("resumable")
+        if isinstance(raw_res, list) and res_ttl > 0:
+            for item in raw_res:
+                if loaded_res >= cap_res:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                hk = str(item.get("history_key") or "").strip()
+                sid = str(item.get("session_id") or "").strip()
+                aid = str(item.get("account_id") or "").strip()
+                if not hk or not sid or not aid or len(hk) > 128 or len(sid) > 256:
+                    continue
+                if ready_ids is not None and aid not in ready_ids:
+                    continue
+                try:
+                    raw_wall = item.get("created_at_wall", 0.0)
+                    if isinstance(raw_wall, bool):
+                        continue
+                    created_wall = float(raw_wall)
+                    if not math.isfinite(created_wall):
+                        continue
+                    age = now_wall - created_wall
+                    if age < -300.0 or age > res_ttl:
+                        continue
+                    raw_step = item.get("last_transcript_step_index", -1)
+                    raw_off = item.get("last_transcript_byte_offset", 0)
+                    raw_mc = item.get("msg_count", 0)
+                    raw_tc = item.get("text_chars", 0)
+                    if any(isinstance(v, bool) for v in (raw_step, raw_off, raw_mc, raw_tc)):
+                        continue
+                    step_idx = int(raw_step)
+                    byte_off = max(0, int(raw_off))
+                    msg_cnt = max(0, int(raw_mc))
+                    text_chars = max(0, int(raw_tc))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                self._resumable_by_history[hk] = _ResumableSessionRef(
+                    session_id=sid,
+                    account_id=aid,
+                    model=str(item.get("model") or ""),
+                    thought_level=str(item["thought_level"]) if isinstance(item.get("thought_level"), str) else None,
+                    requested_thought_level=(
+                        str(item["requested_thought_level"])
+                        if isinstance(item.get("requested_thought_level"), str)
+                        else None
+                    ),
+                    has_tools=bool(item.get("has_tools", False)),
+                    tools_fingerprint=str(item.get("tools_fingerprint") or ""),
+                    tool_choice_mode=str(item.get("tool_choice_mode") or "auto"),
+                    tool_choice_name=str(item.get("tool_choice_name") or ""),
+                    last_transcript_step_index=step_idx,
+                    last_transcript_byte_offset=byte_off,
+                    prompt_settings=None,
+                    prompt_settings_digest=str(item.get("prompt_settings_digest") or ""),
+                    api_token_id=str(item.get("api_token_id") or ""),
+                    conv_root_key=str(item.get("conv_root_key") or ""),
+                    msg_count=msg_cnt,
+                    text_chars=text_chars,
+                    system_hash=str(item.get("system_hash") or ""),
+                    created_at=now_mono - max(0.0, age),
+                    created_at_wall=created_wall,
+                )
+                loaded_res += 1
+        raw_sticky = raw.get("sticky")
+        if isinstance(raw_sticky, list) and policy.account_sticky_mode != "off" and sticky_ttl > 0:
+            for item in raw_sticky:
+                if loaded_sticky >= cap_sticky:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                rk = str(item.get("root_key") or "").strip()
+                aid = str(item.get("account_id") or "").strip()
+                if not rk or not aid or len(rk) > 128:
+                    continue
+                if ready_ids is not None and aid not in ready_ids:
+                    continue
+                try:
+                    raw_upd = item.get("updated_at_wall", 0.0)
+                    if isinstance(raw_upd, bool):
+                        continue
+                    upd_wall = float(raw_upd)
+                    if not math.isfinite(upd_wall):
+                        continue
+                    age = now_wall - upd_wall
+                    if age < -300.0 or age > sticky_ttl:
+                        continue
+                    raw_lmc = item.get("last_msg_count", 0)
+                    raw_ltc = item.get("last_text_chars", 0)
+                    if any(isinstance(v, bool) for v in (raw_lmc, raw_ltc)):
+                        continue
+                    last_mc = max(0, int(raw_lmc))
+                    last_tc = max(0, int(raw_ltc))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                self._sticky_by_root[rk] = _StickyAccountBinding(
+                    account_id=aid,
+                    explicit=bool(item.get("explicit", False)),
+                    last_session_id=str(item.get("last_session_id") or ""),
+                    last_msg_count=last_mc,
+                    last_text_chars=last_tc,
+                    last_has_tools=bool(item.get("last_has_tools", False)),
+                    last_system_hash=str(item.get("last_system_hash") or ""),
+                    api_token_id=str(item.get("api_token_id") or ""),
+                    updated_at_wall=upd_wall,
+                )
+                loaded_sticky += 1
+        if loaded_res or loaded_sticky:
+            log.info("Loaded session_index.json (resumable=%d sticky=%d)", loaded_res, loaded_sticky)
+
+    async def flush_idle_sessions(
+        self,
+        *,
+        include_resumable: bool = False,
+        include_sticky: bool = False,
+    ) -> Dict[str, int]:
+        """Close all currently IDLE sessions (never disturbing RUNNING or SUSPENDED_TOOL turns)."""
+        async with self._meta_lock:
+            idle_sids = [sid for sid, s in self._sessions.items() if s.state == "IDLE"]
+        closed_idle = 0
+        for sid in idle_sids:
+            if await self._destroy_session(sid, cancel_first=False, expected_states={"IDLE"}):
+                closed_idle += 1
+        cleared_res = 0
+        cleared_sticky = 0
+        async with self._meta_lock:
+            if include_resumable:
+                self._resumable_gen += 1
+                self._pending_demotions.clear()
+                cleared_res = len(self._resumable_by_history)
+                self._resumable_by_history.clear()
+            if include_sticky:
+                cleared_sticky = len(self._sticky_by_root)
+                self._sticky_by_root.clear()
+            self._cache_stats["manual_flushed"] += closed_idle
+            payload: Optional[Dict[str, Any]] = None
+            if (include_resumable or include_sticky) and self._current_session_policy().persist_session_index:
+                self._index_dirty = False
+                payload = self._snapshot_index_payload_locked()
+        if payload is not None:
+            try:
+                await self._write_index_serialized(payload)
+            except OSError as exc:
+                async with self._meta_lock:
+                    if not self._stopped:
+                        self._index_dirty = True
+                log.debug("Failed to persist session_index.json after flush: %s", exc)
+        return {
+            "closed_idle": closed_idle,
+            "cleared_resumable": cleared_res,
+            "cleared_sticky": cleared_sticky,
+        }
+
     async def start(self) -> None:
+        await asyncio.to_thread(self._load_session_index_sync)
         if self._reaper_task is None:
             self._reaper_stop_event = asyncio.Event()
             self._reaper_task = asyncio.create_task(self._reaper_loop(), name="acp-session-reaper")
 
     async def stop(self) -> None:
+        policy = self._current_session_policy()
+        persist = bool(policy.persist_session_index)
+        flush_task: Optional[asyncio.Task[None]] = None
         async with self._meta_lock:
             self._stopped = True
-            self._resumable_by_history.clear()
+            flush_task = self._index_flush_task
+            self._index_flush_task = None
         if self._reaper_stop_event is not None:
             self._reaper_stop_event.set()
+        if flush_task is not None and not flush_task.done():
+            flush_task.cancel()
+            try:
+                await flush_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._reaper_task is not None:
             try:
                 await asyncio.wait_for(self._reaper_task, timeout=10.0)
@@ -819,23 +1315,77 @@ class SessionManager:
             except (asyncio.CancelledError, Exception):
                 pass
             self._reaper_task = None
-        sids = list(self._sessions.keys())
+        async with self._meta_lock:
+            # Fold in-flight demotions and promote resident IDLE sessions AFTER stopping the reaper.
+            if persist and policy.session_reuse in ("hybrid", "resume") and self._effective_resume_ttl(policy) > 0:
+                cap_res = max(256, int(self.config.max_sessions) * 4)
+                for sid, (hk, acct_epoch, orig_gen, ref) in list(self._pending_demotions.items()):
+                    if (
+                        hk
+                        and hk not in self._resumable_by_history
+                        and self._account_epochs.get(ref.account_id, 0) == acct_epoch
+                        and orig_gen == self._resumable_gen
+                        and sid not in self._retired_session_ids
+                    ):
+                        self._resumable_by_history[hk] = ref
+                        self._resumable_by_history.move_to_end(hk)
+                if policy.session_reuse == "hybrid":
+                    for sess in self._sessions.values():
+                        if sess.state == "IDLE" and sess.history_hash and sess.session_id not in self._retired_session_ids:
+                            self._resumable_by_history[sess.history_hash] = self._build_resumable_ref_locked(sess)
+                            self._resumable_by_history.move_to_end(sess.history_hash)
+                while len(self._resumable_by_history) > cap_res:
+                    self._resumable_by_history.popitem(last=False)
+            final_payload = self._snapshot_index_payload_locked() if persist else None
+            self._resumable_by_history.clear()
+            self._sticky_by_root.clear()
+            self._pending_demotions.clear()
+            self._retired_session_ids.clear()
+            self._index_dirty = False
+            sids = list(self._sessions.keys())
         if sids:
             await asyncio.gather(
                 *(self._destroy_session(sid, cancel_first=True) for sid in sids),
                 return_exceptions=True,
             )
+        if final_payload is not None and (final_payload.get("resumable") or final_payload.get("sticky") or self._index_path.is_file()):
+            try:
+                await self._write_index_serialized(final_payload)
+            except OSError as exc:
+                log.debug("Failed to write session_index.json on shutdown: %s", exc)
 
-    def stats_snapshot(self) -> Dict[str, int]:
+    def stats_snapshot(self) -> Dict[str, Any]:
         idle = sum(1 for s in self._sessions.values() if s.state == "IDLE")
         running = sum(1 for s in self._sessions.values() if s.state == "RUNNING")
         suspended = sum(1 for s in self._sessions.values() if s.state == "SUSPENDED_TOOL")
+        policy = self._current_session_policy()
         return {
             "total": len(self._sessions),
             "idle": idle,
             "running": running,
             "suspended_tool": suspended,
+            "resumable_refs": len(self._resumable_by_history),
+            "sticky_bindings": len(self._sticky_by_root),
+            "policy_profile": policy.profile,
+            "session_reuse": policy.session_reuse,
+            "account_sticky_mode": policy.account_sticky_mode,
+            "idle_session_ttl": policy.idle_session_ttl,
+            "tool_wait_timeout": policy.tool_wait_timeout,
+            "mem_available_mib": self._get_available_memory_mib(),
+            "cache": dict(self._cache_stats),
+            "miss_reasons": dict(self._miss_reasons),
         }
+
+    def account_busy_counts(self) -> Dict[str, int]:
+        """Count only actively executing or suspended sessions per account (excludes warm IDLE RAM sessions)."""
+        counts: Dict[str, int] = {}
+        for s in self._sessions.values():
+            if s.state in ("RUNNING", "SUSPENDED_TOOL"):
+                counts[s.account_id] = counts.get(s.account_id, 0) + 1
+        for aid, cnt in self._creating_counts.items():
+            if cnt > 0:
+                counts[aid] = counts.get(aid, 0) + cnt
+        return counts
 
     def active_session_ids(self) -> Set[str]:
         return set(self._sessions.keys())
@@ -888,6 +1438,8 @@ class SessionManager:
     async def cancel_session_by_id(self, session_id: str) -> None:
         """Public helper allowing HTTP streaming layers to discard a session on mid-response disconnect."""
         if session_id:
+            async with self._meta_lock:
+                self._mark_session_retired_locked(session_id)
             await self._destroy_session(session_id, cancel_first=True)
 
     async def destroy_sessions_for_account(self, account_id: str) -> None:
@@ -895,8 +1447,13 @@ class SessionManager:
         async with self._meta_lock:
             self._account_epochs[account_id] = self._account_epochs.get(account_id, 0) + 1
             sids = [sid for sid, sess in self._sessions.items() if sess.account_id == account_id]
+            for sid in [k for k, v in self._pending_demotions.items() if v[3].account_id == account_id]:
+                self._pending_demotions.pop(sid, None)
             for hk in [k for k, ref in self._resumable_by_history.items() if ref.account_id == account_id]:
                 self._resumable_by_history.pop(hk, None)
+            for rk in [k for k, b in self._sticky_by_root.items() if b.account_id == account_id]:
+                self._sticky_by_root.pop(rk, None)
+            self._schedule_index_flush_locked()
         if sids:
             await asyncio.gather(
                 *(self._destroy_session(sid, cancel_first=True) for sid in sids),
@@ -949,6 +1506,179 @@ class SessionManager:
                 self._cached_models = [m for m in avail if isinstance(m, dict)]
                 self._models_fetched_at = time.monotonic()
 
+    async def _demote_or_destroy_idle_session(
+        self,
+        session_id: str,
+        *,
+        policy: SessionPolicySettings,
+        reason: str = "ttl",
+    ) -> bool:
+        """Close an IDLE session, demoting it into `_resumable_by_history` first when running in `hybrid` mode."""
+        ref: Optional[_ResumableSessionRef] = None
+        history_key = ""
+        target_sess: Optional[ManagedSession] = None
+        orig_seq = 0
+        orig_history: Optional[str] = None
+        acct_epoch = 0
+        orig_gen = 0
+        pending_registered = False
+        can_demote = policy.session_reuse == "hybrid" and self._effective_resume_ttl(policy) > 0
+        async with self._meta_lock:
+            sess = self._sessions.get(session_id)
+            if sess is None or sess.state != "IDLE":
+                return False
+            target_sess = sess
+            orig_seq = sess.state_seq
+            orig_history = sess.history_hash
+            if (
+                can_demote
+                and orig_history
+                and not self._stopped
+                and sess.proc.alive
+                and session_id not in self._retired_session_ids
+            ):
+                history_key = orig_history
+                acct_epoch = self._account_epochs.get(sess.account_id, 0)
+                orig_gen = self._resumable_gen
+                ref = self._build_resumable_ref_locked(sess)
+                self._pending_demotions[session_id] = (history_key, acct_epoch, orig_gen, ref)
+                pending_registered = True
+        destroyed = False
+        published = False
+        with anyio.CancelScope(shield=True):
+            try:
+                destroyed = await self._destroy_session(
+                    session_id,
+                    cancel_first=False,
+                    expected_states={"IDLE"},
+                    expected_session=target_sess,
+                    expected_state_seq=orig_seq,
+                    expected_history_hash=orig_history,
+                )
+            finally:
+                if pending_registered:
+                    async with self._meta_lock:
+                        if destroyed and ref is not None and history_key:
+                            published = self._publish_demoted_ref_locked(
+                                history_key,
+                                ref,
+                                acct_epoch=acct_epoch,
+                                orig_gen=orig_gen,
+                                increment_demoted=True,
+                            )
+                        else:
+                            self._pending_demotions.pop(session_id, None)
+        if published:
+            log.debug("Demoted idle session %s to resumable index (reason=%s)", session_id[:8], reason)
+        return destroyed
+
+    async def _run_reaper_tick(self) -> None:
+        now = time.monotonic()
+        now_wall = time.time()
+        policy = self._current_session_policy()
+        idle_ttl = max(0.0, float(policy.idle_session_ttl))
+        eff_res_ttl = self._effective_resume_ttl(policy)
+        if policy.session_reuse in ("resume", "hybrid"):
+            resumable_ttl = eff_res_ttl
+        elif policy.session_reuse == "off":
+            resumable_ttl = 0.0
+        else:
+            resumable_ttl = min(eff_res_ttl, max(300.0, idle_ttl * 10.0))
+        sticky_ttl = max(0.0, float(policy.account_sticky_ttl))
+        track_sticky = (policy.account_sticky_mode != "off" and sticky_ttl > 0) or policy.retire_on_compaction
+        effective_sticky_ttl = sticky_ttl if sticky_ttl > 0 else 86400.0
+        idle_expired: List[str] = []
+        idle_surplus: List[str] = []
+        dead_proc_sids: List[str] = []
+        zombie_susp: List[Tuple[str, ManagedSession]] = []
+        dirty = False
+        async with self._meta_lock:
+            surviving_idle: List[Tuple[float, str]] = []
+            for sid, sess in self._sessions.items():
+                if not sess.proc.alive:
+                    dead_proc_sids.append(sid)
+                elif sess.state == "IDLE":
+                    if idle_ttl > 0 and (now - sess.last_used) > idle_ttl:
+                        idle_expired.append(sid)
+                    else:
+                        surviving_idle.append((sess.last_used, sid))
+                elif sess.state == "SUSPENDED_TOOL" and (
+                    sess.active_turn is None
+                    or sess.active_turn.prompt_task.done()
+                    or (bool(sess.suspended_calls) and all(p.future.done() for p in sess.suspended_calls.values()))
+                ):
+                    zombie_susp.append((sid, sess))
+            if policy.max_idle_sessions > 0 and len(surviving_idle) > policy.max_idle_sessions:
+                surviving_idle.sort()
+                overflow = len(surviving_idle) - policy.max_idle_sessions
+                idle_surplus = [sid for _, sid in surviving_idle[:overflow]]
+            expired_refs = [
+                hk
+                for hk, ref in self._resumable_by_history.items()
+                if (
+                    resumable_ttl <= 0
+                    or not math.isfinite(ref.created_at_wall)
+                    or not math.isfinite(ref.created_at)
+                    or (now_wall - ref.created_at_wall) > resumable_ttl
+                    or (now - ref.created_at) > resumable_ttl
+                )
+            ]
+            for hk in expired_refs:
+                self._resumable_by_history.pop(hk, None)
+                dirty = True
+            if not track_sticky:
+                if self._sticky_by_root:
+                    self._sticky_by_root.clear()
+                    dirty = True
+            else:
+                expired_sticky = [
+                    rk
+                    for rk, b in self._sticky_by_root.items()
+                    if not math.isfinite(b.updated_at_wall) or (now_wall - b.updated_at_wall) > effective_sticky_ttl
+                ]
+                for rk in expired_sticky:
+                    self._sticky_by_root.pop(rk, None)
+                    dirty = True
+            if dirty:
+                self._schedule_index_flush_locked()
+        for sid in idle_expired:
+            await self._demote_or_destroy_idle_session(sid, policy=policy, reason="ttl")
+        for sid in idle_surplus:
+            if await self._demote_or_destroy_idle_session(sid, policy=policy, reason="max_idle"):
+                self._cache_stats["evicted_lru"] += 1
+        if policy.min_available_memory_mib > 0:
+            for _ in range(16):
+                avail_mb = self._get_available_memory_mib()
+                if avail_mb is None or avail_mb >= policy.min_available_memory_mib:
+                    break
+                async with self._meta_lock:
+                    cands = sorted((s.last_used, sid) for sid, s in self._sessions.items() if s.state == "IDLE")
+                if not cands:
+                    break
+                victim_sid = cands[0][1]
+                if await self._demote_or_destroy_idle_session(victim_sid, policy=policy, reason="low_memory"):
+                    self._cache_stats["evicted_low_mem"] += 1
+                    log.warning(
+                        "Low available memory (%d MiB < %d MiB); released/demoted oldest IDLE session %s",
+                        avail_mb,
+                        policy.min_available_memory_mib,
+                        victim_sid[:8],
+                    )
+        for sid in dead_proc_sids:
+            await self._destroy_session(sid, cancel_first=False, require_dead_proc=True)
+        for sid, zsess in zombie_susp:
+            await self._destroy_session(
+                sid,
+                cancel_first=False,
+                expected_states={"SUSPENDED_TOOL"},
+                expected_session=zsess,
+            )
+        if self.account_manager is not None and self.config.account_idle_ttl > 0:
+            await self.account_manager.hibernate_idle_pools(
+                active_account_ids_fn=self.active_account_ids,
+                idle_ttl=self.config.account_idle_ttl,
+            )
+
     async def _reaper_loop(self) -> None:
         stop_ev = self._reaper_stop_event
         try:
@@ -961,35 +1691,13 @@ class SessionManager:
                         pass
                 else:
                     await asyncio.sleep(15.0)
-                now = time.monotonic()
-                idle_expired: List[str] = []
-                dead_proc_sids: List[str] = []
-                resumable_ttl = max(300.0, float(self.config.idle_session_ttl) * 10.0)
-                async with self._meta_lock:
-                    for sid, sess in self._sessions.items():
-                        if not sess.proc.alive:
-                            dead_proc_sids.append(sid)
-                        elif sess.state == "IDLE" and (now - sess.last_used) > self.config.idle_session_ttl:
-                            idle_expired.append(sid)
-                    expired_refs = [
-                        hk for hk, ref in self._resumable_by_history.items() if (now - ref.created_at) > resumable_ttl
-                    ]
-                    for hk in expired_refs:
-                        self._resumable_by_history.pop(hk, None)
-                for sid in idle_expired:
-                    await self._destroy_session(sid, cancel_first=False, expected_states={"IDLE"})
-                for sid in dead_proc_sids:
-                    await self._destroy_session(sid, cancel_first=False, require_dead_proc=True)
-                if self.account_manager is not None and self.config.account_idle_ttl > 0:
-                    await self.account_manager.hibernate_idle_pools(
-                        active_account_ids_fn=self.active_account_ids,
-                        idle_ttl=self.config.account_idle_ttl,
-                    )
+                await self._run_reaper_tick()
         except asyncio.CancelledError:
             raise
 
     async def _reserve_session_slot(self) -> None:
-        """Atomically reserve one capacity slot under `_meta_lock`, evicting IDLE/SUSPENDED victims if needed."""
+        """Atomically reserve one capacity slot under `_meta_lock`, demoting/evicting IDLE or SUSPENDED victims if needed."""
+        policy = self._current_session_policy()
         while True:
             victim_sid: Optional[str] = None
             victim_state: Optional[str] = None
@@ -1016,11 +1724,16 @@ class SessionManager:
                         victim_state = "SUSPENDED_TOOL"
             if victim_sid is None or victim_state is None:
                 raise AcpProcessError("Maximum concurrent active ACP sessions reached", code=503)
-            await self._destroy_session(
-                victim_sid,
-                cancel_first=(victim_state == "SUSPENDED_TOOL"),
-                expected_states={victim_state},
-            )
+            if victim_state == "IDLE":
+                if await self._demote_or_destroy_idle_session(victim_sid, policy=policy, reason="capacity"):
+                    self._cache_stats["evicted_lru"] += 1
+            else:
+                if await self._destroy_session(
+                    victim_sid,
+                    cancel_first=True,
+                    expected_states={victim_state},
+                ):
+                    self._cache_stats["evicted_lru"] += 1
 
     async def _destroy_session(
         self,
@@ -1030,19 +1743,25 @@ class SessionManager:
         expected_states: Optional[Set[str]] = None,
         require_dead_proc: bool = False,
         expected_session: Optional[ManagedSession] = None,
-    ) -> None:
-        """Atomically detach and tear down a session under a shielded cancel scope."""
+        expected_state_seq: Optional[int] = None,
+        expected_history_hash: Optional[str] = None,
+    ) -> bool:
+        """Atomically detach and tear down a session under a shielded cancel scope. Returns True if detached."""
         with anyio.CancelScope(shield=True):
             async with self._meta_lock:
                 sess = self._sessions.get(session_id)
                 if sess is None:
-                    return
+                    return False
                 if expected_session is not None and sess is not expected_session:
-                    return
+                    return False
                 if expected_states is not None and sess.state not in expected_states:
-                    return
+                    return False
+                if expected_state_seq is not None and sess.state_seq != expected_state_seq:
+                    return False
+                if expected_history_hash is not None and sess.history_hash != expected_history_hash:
+                    return False
                 if require_dead_proc and sess.proc.alive:
-                    return
+                    return False
                 self._sessions.pop(session_id, None)
                 if sess.history_hash and self._idle_by_history.get(sess.history_hash) == session_id:
                     self._idle_by_history.pop(sess.history_hash, None)
@@ -1050,6 +1769,7 @@ class SessionManager:
                     if self._suspended_by_call_id.get(cid) == session_id:
                         self._suspended_by_call_id.pop(cid, None)
                 sess.state = "CLOSED"
+                sess.state_seq += 1
 
             # Never cancel the watchdog task if _destroy_session was invoked BY the watchdog itself (P0-1)!
             wd = sess.suspended_watchdog
@@ -1098,6 +1818,7 @@ class SessionManager:
 
             await _cancel_prompt_task()
             await sess.proc.close_session(session_id)
+            return True
 
     async def _create_session(
         self,
@@ -1105,6 +1826,12 @@ class SessionManager:
         *,
         outbound_req: Optional[CanonicalRequest] = None,
         prompt_settings: Optional[PromptProtectionSettings] = None,
+        session_policy: Optional[SessionPolicySettings] = None,
+        sticky_account_id: Optional[str] = None,
+        sticky_strict: bool = False,
+        sticky_hit_out: Optional[List[bool]] = None,
+        conv_root_key: str = "",
+        conv_root_explicit: bool = False,
         exclude_account_ids: Optional[Set[str]] = None,
         attempted_account_out: Optional[List[str]] = None,
         attempted_epoch_out: Optional[List[int]] = None,
@@ -1112,6 +1839,7 @@ class SessionManager:
         await self._reserve_session_slot()
         out_req = outbound_req or req
         eff_settings = prompt_settings or self._current_prompt_settings()
+        eff_policy = session_policy or self._current_session_policy()
         has_tools = bool(out_req.tools)
         proc: Optional[AcpProcess] = None
         mcp_route: Optional[RegisteredMcpRoute] = None
@@ -1125,15 +1853,21 @@ class SessionManager:
         try:
             if self.account_manager is not None:
                 account_id, chosen_pool = await self.account_manager.select_pool_for_request(
+                    sticky_account_id=sticky_account_id,
+                    sticky_strict=sticky_strict,
                     active_counts=self.account_session_counts(),
+                    busy_counts=self.account_busy_counts(),
                     exclude_account_ids=exclude_account_ids,
+                    sticky_hit_out=sticky_hit_out,
                 )
                 if account_id:
                     account_state_epoch = self.account_manager.get_account_state_epoch(account_id)
             else:
                 account_id, chosen_pool = DEFAULT_ACCOUNT_ID, self.pool
+            local_acct_epoch = 0
             if account_id:
                 async with self._meta_lock:
+                    local_acct_epoch = self._account_epochs.get(account_id, 0)
                     self._creating_counts[account_id] = self._creating_counts.get(account_id, 0) + 1
                     counted_account = account_id
             if attempted_account_out is not None and account_id:
@@ -1162,7 +1896,7 @@ class SessionManager:
                     mcp_mapper,
                     # SessionManager's per-dispatch watchdog enforces exact `tool_wait_timeout`;
                     # VirtualMCPServer keeps a wide backstop so late-coalesced calls don't expire early.
-                    safety_timeout=max(self.config.tool_wait_timeout * 4.0, 600.0),
+                    safety_timeout=self._mcp_safety_timeout(eff_policy),
                     on_tool_call=tool_deque.push,
                 )
                 mcp_servers = self.virtual_mcp.build_acp_mcp_config(mcp_route.route_token)
@@ -1247,26 +1981,9 @@ class SessionManager:
                                     str(o.get("value")) for o in opts if isinstance(o, dict) and o.get("value")
                                 }
 
-            target_thought = req.model_spec.thought_level
-            if target_thought:
-                if target_thought in ("none", "minimal"):
-                    target_thought = "low"
-                if valid_thoughts is not None:
-                    if not valid_thoughts:
-                        target_thought = None
-                    elif target_thought not in valid_thoughts:
-                        if target_thought in ("xhigh", "max") and "high" in valid_thoughts:
-                            target_thought = "high"
-                        elif "low" in valid_thoughts and target_thought == "low":
-                            target_thought = "low"
-                        elif "medium" in valid_thoughts:
-                            target_thought = "medium"
-                        elif "low" in valid_thoughts:
-                            target_thought = "low"
-                        else:
-                            target_thought = None
-                if target_thought and target_thought != current_thought:
-                    await proc.set_config_option(sid, thought_opt_id, target_thought)
+            target_thought = _resolve_target_thought(req.model_spec.thought_level, valid_thoughts)
+            if target_thought and target_thought != current_thought:
+                await proc.set_config_option(sid, thought_opt_id, target_thought)
 
             sess = ManagedSession(
                 session_id=sid,
@@ -1282,15 +1999,27 @@ class SessionManager:
                 tool_choice_name=req.tool_choice_name,
                 account_id=account_id,
                 account_state_epoch=account_state_epoch,
+                account_mgr_epoch=local_acct_epoch,
                 mcp_route=mcp_route,
                 state="RUNNING",
                 fresh_offload_flags=(
                     (offload_flags_out[0], offload_flags_out[1]) if len(offload_flags_out) == 2 else None
                 ),
                 prompt_settings=eff_settings,
+                prompt_settings_digest=prompt_settings_digest(eff_settings),
                 api_token_id=req.api_token_id,
+                conv_root_key=conv_root_key,
+                conv_root_explicit=conv_root_explicit,
+                msg_count=len(req.messages),
+                text_chars=self._estimate_request_chars(req),
+                system_hash=req.system_prompt_hash(),
+                model_opt_id=model_opt_id,
+                thought_opt_id=thought_opt_id,
+                valid_thoughts=valid_thoughts,
             )
             async with self._meta_lock:
+                if self._stopped or (account_id and self._account_epochs.get(account_id, 0) != local_acct_epoch):
+                    raise AcpProcessError("Account torn down during session/new", code=503)
                 self._sessions[sid] = sess
                 self._creating_sessions = max(0, self._creating_sessions - 1)
                 if counted_account:
@@ -1490,6 +2219,7 @@ class SessionManager:
                     for cid in list(sess.suspended_calls.keys()):
                         self._suspended_by_call_id.pop(cid, None)
                     sess.state = "RUNNING"
+                    sess.state_seq += 1
                     sess.last_used = time.monotonic()
                     wd = sess.suspended_watchdog
                     sess.suspended_watchdog = None
@@ -1524,6 +2254,7 @@ class SessionManager:
                         for cid in list(sess.suspended_calls.keys()):
                             self._suspended_by_call_id.pop(cid, None)
                         sess.state = "RUNNING"
+                        sess.state_seq += 1
                         sess.last_used = time.monotonic()
                         wd = sess.suspended_watchdog
                         sess.suspended_watchdog = None
@@ -1615,8 +2346,14 @@ class SessionManager:
         ref: _ResumableSessionRef,
         *,
         outbound_req: Optional[CanonicalRequest] = None,
+        prompt_settings: Optional[PromptProtectionSettings] = None,
+        session_policy: Optional[SessionPolicySettings] = None,
+        conv_root_key: str = "",
+        conv_root_explicit: bool = False,
     ) -> Optional[ManagedSession]:
         """Re-open a persisted disk session via ACP `session/resume` without holding any IDLE worker RAM."""
+        eff_policy = session_policy or self._current_session_policy()
+        eff_prompt = prompt_settings if prompt_settings is not None else ref.prompt_settings
         await self._reserve_session_slot()
         proc: Optional[AcpProcess] = None
         mcp_route: Optional[RegisteredMcpRoute] = None
@@ -1628,10 +2365,14 @@ class SessionManager:
                 acct_id, chosen_pool = await self.account_manager.select_pool_for_request(
                     preferred_account_id=ref.account_id
                 )
+                account_state_epoch = self.account_manager.get_account_state_epoch(acct_id) if acct_id else None
             else:
                 acct_id, chosen_pool = DEFAULT_ACCOUNT_ID, self.pool
+                account_state_epoch = None
+            local_acct_epoch = 0
             if acct_id:
                 async with self._meta_lock:
+                    local_acct_epoch = self._account_epochs.get(acct_id, 0)
                     self._creating_counts[acct_id] = self._creating_counts.get(acct_id, 0) + 1
                     counted_account = acct_id
             proc = await (chosen_pool.get_tool_process() if ref.has_tools else chosen_pool.get_chat_process())
@@ -1655,39 +2396,95 @@ class SessionManager:
                 mcp_route = self.virtual_mcp.register_session(
                     mcp_tools,
                     mcp_mapper,
-                    safety_timeout=max(self.config.tool_wait_timeout * 4.0, 600.0),
+                    safety_timeout=self._mcp_safety_timeout(eff_policy),
                     on_tool_call=tool_deque.push,
                 )
                 mcp_servers = self.virtual_mcp.build_acp_mcp_config(mcp_route.route_token)
 
-            await proc.resume_session(ref.session_id, mcp_servers=mcp_servers)
+            res_resume = await proc.resume_session(ref.session_id, mcp_servers=mcp_servers)
             resumed = True
+
+            # Re-sync model & thought_level when agy reports differing restored defaults or caller changed tier in place.
+            model_opt_id = "model"
+            thought_opt_id = "thought_level"
+            current_model = ""
+            current_thought = ""
+            raw_cfg_opts = res_resume.get("configOptions") if isinstance(res_resume, dict) else None
+            valid_thoughts: Optional[Set[str]] = set() if isinstance(raw_cfg_opts, list) and raw_cfg_opts else None
+            for opt in raw_cfg_opts or []:
+                if not isinstance(opt, dict):
+                    continue
+                oid = str(opt.get("id") or "")
+                cat = str(opt.get("category") or "")
+                if cat == "model" or oid == "model":
+                    model_opt_id = oid or "model"
+                    current_model = str(opt.get("currentValue") or "")
+                elif cat == "thought_level" or oid == "thought_level":
+                    thought_opt_id = oid or "thought_level"
+                    current_thought = str(opt.get("currentValue") or "")
+                    opts = opt.get("options")
+                    if isinstance(opts, list) and opts:
+                        valid_thoughts = {str(o.get("value")) for o in opts if isinstance(o, dict) and o.get("value")}
+
+            target_model = req.model_spec.acp_model or ref.model
+            if raw_cfg_opts and target_model and target_model != current_model:
+                set_res = await proc.set_config_option(ref.session_id, model_opt_id, target_model)
+                if isinstance(set_res, dict) and isinstance(set_res.get("configOptions"), list):
+                    valid_thoughts = set()
+                    current_thought = ""
+                    for opt in set_res["configOptions"]:
+                        if isinstance(opt, dict) and (
+                            opt.get("category") == "thought_level" or opt.get("id") == "thought_level"
+                        ):
+                            thought_opt_id = str(opt.get("id") or "thought_level")
+                            current_thought = str(opt.get("currentValue") or "")
+                            opts = opt.get("options")
+                            if isinstance(opts, list) and opts:
+                                valid_thoughts = {
+                                    str(o.get("value")) for o in opts if isinstance(o, dict) and o.get("value")
+                                }
+
+            target_thought = _resolve_target_thought(req.model_spec.thought_level, valid_thoughts)
+            if target_thought and (
+                (raw_cfg_opts and target_thought != current_thought)
+                or (not raw_cfg_opts and eff_policy.allow_thought_inplace_switch and target_thought != ref.thought_level)
+            ):
+                await proc.set_config_option(ref.session_id, thought_opt_id, target_thought)
+
             sess = ManagedSession(
                 session_id=ref.session_id,
                 proc=proc,
-                model=ref.model,
-                thought_level=ref.thought_level,
+                model=target_model,
+                thought_level=target_thought or current_thought or ref.thought_level,
                 system_prompt=req.system_prompt,
                 has_tools=ref.has_tools,
                 tool_deque=tool_deque,
-                requested_thought_level=ref.requested_thought_level,
+                requested_thought_level=req.model_spec.thought_level,
                 tools_fingerprint=ref.tools_fingerprint,
                 tool_choice_mode=ref.tool_choice_mode,
                 tool_choice_name=ref.tool_choice_name,
                 account_id=acct_id,
-                account_state_epoch=(
-                    self.account_manager.get_account_state_epoch(acct_id)
-                    if self.account_manager is not None and acct_id
-                    else None
-                ),
+                account_state_epoch=account_state_epoch,
+                account_mgr_epoch=local_acct_epoch,
                 mcp_route=mcp_route,
                 state="RUNNING",
                 last_transcript_step_index=ref.last_transcript_step_index,
                 last_transcript_byte_offset=ref.last_transcript_byte_offset,
-                prompt_settings=ref.prompt_settings,
+                prompt_settings=eff_prompt,
+                prompt_settings_digest=ref.prompt_settings_digest or prompt_settings_digest(eff_prompt),
                 api_token_id=ref.api_token_id,
+                conv_root_key=conv_root_key or ref.conv_root_key,
+                conv_root_explicit=conv_root_explicit,
+                msg_count=len(req.messages),
+                text_chars=self._estimate_request_chars(req),
+                system_hash=req.system_prompt_hash(),
+                model_opt_id=model_opt_id,
+                thought_opt_id=thought_opt_id,
+                valid_thoughts=valid_thoughts,
             )
             async with self._meta_lock:
+                if self._stopped or (acct_id and self._account_epochs.get(acct_id, 0) != local_acct_epoch):
+                    raise AcpProcessError("Account torn down during session/resume", code=503)
                 self._sessions[ref.session_id] = sess
                 self._creating_sessions = max(0, self._creating_sessions - 1)
                 if counted_account:
@@ -1725,14 +2522,27 @@ class SessionManager:
         *,
         outbound_req: Optional[CanonicalRequest] = None,
         prompt_settings: Optional[PromptProtectionSettings] = None,
+        session_policy: Optional[SessionPolicySettings] = None,
+        conv_root_key: str = "",
+        conv_root_explicit: bool = False,
+        hit_kind_out: Optional[List[str]] = None,
+        miss_reason_out: Optional[List[str]] = None,
     ) -> Optional[ManagedSession]:
-        """Reuse an idle RAM session (`memory`) or persisted disk session (`resume`) when exact prefix matches."""
-        reuse_mode = self.config.session_reuse
+        """Reuse an idle RAM session (`memory`/`hybrid`) or persisted disk session (`resume`/`hybrid`) on prefix match."""
+        policy = session_policy or self._current_session_policy()
+        reuse_mode = policy.session_reuse
+
+        def _set_miss(reason: str) -> None:
+            if miss_reason_out is not None:
+                miss_reason_out[:] = [reason]
+
         if reuse_mode == "off":
+            _set_miss("reuse_off")
             return None
-        if reuse_mode == "memory" and not self._idle_by_history:
-            return None
-        if reuse_mode == "resume" and not self._resumable_by_history:
+        can_mem = reuse_mode in ("memory", "hybrid") and bool(self._idle_by_history)
+        can_res = reuse_mode in ("resume", "hybrid") and bool(self._resumable_by_history)
+        if not can_mem and not can_res:
+            _set_miss("ttl_expired_or_new")
             return None
         if (
             not req.messages
@@ -1740,9 +2550,11 @@ class SessionManager:
             or req.messages[-1].tool_results
             or req.trailing_tool_results
         ):
+            _set_miss("non_user_tail")
             return None
         out_req = outbound_req or req
         eff_settings = prompt_settings or self._current_prompt_settings()
+        eff_digest = prompt_settings_digest(eff_settings)
         # Avoid agy's ~192 KB USER_INPUT cap on oversized single user turns by falling back to fresh meta_append offload.
         if (
             self.config.system_prompt_mode == "meta_append"
@@ -1753,49 +2565,285 @@ class SessionManager:
                 or len(out_req.messages[-1].text.encode("utf-8")) > USER_TAIL_OFFLOAD_BYTES
             )
         ):
+            _set_miss("oversized_tail")
             return None
 
+        inc_thought = not policy.allow_thought_inplace_switch
         if self._estimate_request_chars(req) >= 65536:
-            prefix_key = await asyncio.to_thread(req.prefix_hash)
+            prefix_key = await asyncio.to_thread(
+                req.prefix_hash,
+                include_thought_level=inc_thought,
+                normalize_assistant_ws=True,
+            )
         else:
-            prefix_key = req.prefix_hash()
+            prefix_key = req.prefix_hash(
+                include_thought_level=inc_thought,
+                normalize_assistant_ws=True,
+            )
         if not prefix_key:
+            _set_miss("empty_prefix")
             return None
 
-        if reuse_mode == "resume":
+        # 1) Try warm IDLE RAM session first (`memory` and `hybrid`).
+        if can_mem:
+            stale_sid: Optional[str] = None
+            claimed: Optional[ManagedSession] = None
+            async with self._meta_lock:
+                sid = self._idle_by_history.pop(prefix_key, None)
+                if sid is not None:
+                    sess = self._sessions.get(sid)
+                    if sess is not None and sess.state == "IDLE" and sess.proc.alive:
+                        if sess.api_token_id != req.api_token_id:
+                            self._idle_by_history[prefix_key] = sid
+                        elif sess.prompt_settings is not None and sess.prompt_settings != eff_settings:
+                            stale_sid = sid
+                        else:
+                            sess.state = "RUNNING"
+                            sess.state_seq += 1
+                            sess.history_hash = None
+                            sess.last_used = time.monotonic()
+                            if conv_root_key and not sess.conv_root_key:
+                                sess.conv_root_key = conv_root_key
+                                sess.conv_root_explicit = conv_root_explicit
+                            claimed = sess
+            if stale_sid is not None:
+                await self._destroy_session(stale_sid, cancel_first=False, expected_states={"IDLE"})
+                _set_miss("prompt_settings_changed")
+                return None
+            if claimed is not None:
+                if claimed.mcp_route is not None:
+                    claimed.mcp_route.safety_timeout = self._mcp_safety_timeout(policy)
+                if policy.allow_thought_inplace_switch and req.model_spec.thought_level != claimed.requested_thought_level:
+                    target_thought = _resolve_target_thought(req.model_spec.thought_level, claimed.valid_thoughts)
+                    if target_thought and target_thought != claimed.thought_level:
+                        try:
+                            await claimed.proc.set_config_option(
+                                claimed.session_id,
+                                claimed.thought_opt_id,
+                                target_thought,
+                            )
+                            claimed.thought_level = target_thought
+                            claimed.requested_thought_level = req.model_spec.thought_level
+                            self._cache_stats["thought_inplace_switches"] += 1
+                        except BaseException as exc:
+                            with anyio.CancelScope(shield=True):
+                                await self._destroy_session(claimed.session_id, cancel_first=False, expected_session=claimed)
+                            if not isinstance(exc, Exception):
+                                raise
+                            log.info(
+                                "In-place thought_level switch failed on session %s (%s); rebuilding session",
+                                claimed.session_id[:8],
+                                exc,
+                            )
+                            _set_miss("thought_switch_failed")
+                            return None
+                    else:
+                        claimed.requested_thought_level = req.model_spec.thought_level
+                if hit_kind_out is not None:
+                    hit_kind_out[:] = ["mem_hit"]
+                return claimed
+
+        # 2) Try zero-RAM persisted disk session via ACP `session/resume` (`resume` and `hybrid`).
+        if can_res:
+            res_ttl = self._effective_resume_ttl(policy)
+            now_wall = time.time()
             async with self._meta_lock:
                 ref = self._resumable_by_history.pop(prefix_key, None)
-            if ref is None:
+                if ref is not None:
+                    self._schedule_index_flush_locked()
+            if ref is not None:
+                if ref.api_token_id != req.api_token_id:
+                    async with self._meta_lock:
+                        self._resumable_by_history[prefix_key] = ref
+                    _set_miss("tenant_mismatch")
+                    return None
+                if res_ttl <= 0 or (now_wall - ref.created_at_wall) > res_ttl:
+                    _set_miss("ttl_expired_or_new")
+                    return None
+                if ref.prompt_settings is not None:
+                    if ref.prompt_settings != eff_settings:
+                        _set_miss("prompt_settings_changed")
+                        return None
+                elif ref.prompt_settings_digest != eff_digest:
+                    _set_miss("prompt_settings_changed")
+                    return None
+                resumed_sess = await self._try_resume_disk_session(
+                    req,
+                    ref,
+                    outbound_req=out_req,
+                    prompt_settings=eff_settings,
+                    session_policy=policy,
+                    conv_root_key=conv_root_key,
+                    conv_root_explicit=conv_root_explicit,
+                )
+                if resumed_sess is not None:
+                    if hit_kind_out is not None:
+                        hit_kind_out[:] = ["resume_hit"]
+                    return resumed_sess
+                _set_miss("resume_failed")
                 return None
-            if ref.api_token_id != req.api_token_id:
-                return None
-            if ref.prompt_settings is not None and ref.prompt_settings != eff_settings:
-                return None
-            return await self._try_resume_disk_session(req, ref, outbound_req=out_req)
 
-        stale_sid: Optional[str] = None
-        async with self._meta_lock:
-            sid = self._idle_by_history.pop(prefix_key, None)
-            if sid is None:
-                return None
-            sess = self._sessions.get(sid)
-            if sess is None or sess.state != "IDLE" or not sess.proc.alive:
-                return None
-            if sess.api_token_id != req.api_token_id:
-                # Re-insert under its original key (defense in depth; prefix_hash already includes api_token_id)
-                self._idle_by_history[prefix_key] = sid
-                return None
-            if sess.prompt_settings is not None and sess.prompt_settings != eff_settings:
-                stale_sid = sid
-                sess = None
-            else:
-                sess.state = "RUNNING"
-                sess.history_hash = None
-                sess.last_used = time.monotonic()
-                return sess
-        if stale_sid is not None:
-            await self._destroy_session(stale_sid, cancel_first=False, expected_states={"IDLE"})
+        _set_miss(await self._classify_prefix_miss_reason(req, conv_root_key))
         return None
+
+    async def _classify_prefix_miss_reason(self, req: CanonicalRequest, conv_root_key: str) -> str:
+        if not conv_root_key:
+            return "prefix_diverged"
+        req_sys_hash = req.system_prompt_hash()
+        async with self._meta_lock:
+            b = self._sticky_by_root.get(conv_root_key)
+            if b is None or b.api_token_id != req.api_token_id:
+                return "ttl_expired_or_new"
+            sess = self._sessions.get(b.last_session_id)
+            if sess is not None and sess.api_token_id == req.api_token_id:
+                if sess.model != req.model_spec.acp_model:
+                    return "model_changed"
+                if sess.tools_fingerprint != req.tools_fingerprint:
+                    return "tools_changed"
+                if sess.system_hash != req_sys_hash:
+                    return "system_changed"
+                return "prefix_diverged"
+            if b.last_system_hash != req_sys_hash:
+                return "system_changed"
+            return "prefix_diverged"
+
+    async def _lookup_sticky_account(self, conv_root_key: str, api_token_id: str, policy: SessionPolicySettings) -> str:
+        if policy.account_sticky_mode == "off" or not conv_root_key or policy.account_sticky_ttl <= 0:
+            return ""
+        now_wall = time.time()
+        async with self._meta_lock:
+            b = self._sticky_by_root.get(conv_root_key)
+            if b is None or b.api_token_id != api_token_id:
+                return ""
+            if not math.isfinite(b.updated_at_wall) or (now_wall - b.updated_at_wall) > policy.account_sticky_ttl:
+                self._sticky_by_root.pop(conv_root_key, None)
+                self._schedule_index_flush_locked()
+                return ""
+            self._sticky_by_root.move_to_end(conv_root_key)
+            return b.account_id
+
+    async def _record_sticky_binding(
+        self,
+        sess: ManagedSession,
+        req: CanonicalRequest,
+        *,
+        policy: SessionPolicySettings,
+        extra_assistant_chars: int = 0,
+        extra_messages: int = 0,
+    ) -> None:
+        track_sticky = (policy.account_sticky_mode != "off" and policy.account_sticky_ttl > 0) or policy.retire_on_compaction
+        if not track_sticky or not sess.account_id:
+            return
+        root_key = sess.conv_root_key
+        is_exp = sess.conv_root_explicit
+        if not root_key:
+            root_key, is_exp = self._binding_root_key_for_save(req)
+            sess.conv_root_key = root_key
+            sess.conv_root_explicit = is_exp
+        if not root_key:
+            return
+        msg_cnt = len(req.messages) + extra_messages
+        txt_chars = self._estimate_request_chars(req) + max(0, extra_assistant_chars)
+        sys_hash = req.system_prompt_hash()
+        sess.msg_count = msg_cnt
+        sess.text_chars = txt_chars
+        sess.system_hash = sys_hash
+        async with self._meta_lock:
+            if (
+                self._stopped
+                or sess.state == "CLOSED"
+                or self._account_epochs.get(sess.account_id, 0) != sess.account_mgr_epoch
+            ):
+                return
+            prev = self._sticky_by_root.get(root_key)
+            # Never let a single-turn non-tool helper request (e.g. title generator sharing metadata.user_id)
+            # overwrite the tracked main tool-enabled session account or compaction pointer—even after helper failover.
+            if (
+                prev is not None
+                and prev.api_token_id == req.api_token_id
+                and prev.last_has_tools
+                and not sess.has_tools
+                and len(req.messages) <= 1
+                and prev.last_system_hash != sys_hash
+            ):
+                self._sticky_by_root[root_key] = replace(prev, updated_at_wall=time.time())
+            else:
+                self._sticky_by_root[root_key] = _StickyAccountBinding(
+                    account_id=sess.account_id,
+                    explicit=is_exp,
+                    last_session_id=sess.session_id,
+                    last_msg_count=msg_cnt,
+                    last_text_chars=txt_chars,
+                    last_has_tools=sess.has_tools,
+                    last_system_hash=sys_hash,
+                    api_token_id=req.api_token_id,
+                    updated_at_wall=time.time(),
+                )
+            self._sticky_by_root.move_to_end(root_key)
+            cap_sticky = max(512, int(self.config.max_sessions) * 8)
+            while len(self._sticky_by_root) > cap_sticky:
+                self._sticky_by_root.popitem(last=False)
+            if policy.account_sticky_mode != "off" and policy.account_sticky_ttl > 0:
+                self._schedule_index_flush_locked()
+
+    async def _maybe_retire_compacted_session(
+        self,
+        req: CanonicalRequest,
+        *,
+        has_tools: bool,
+        conv_root_key: str,
+        conv_root_explicit: bool,
+        policy: SessionPolicySettings,
+    ) -> bool:
+        """Retire an obsolete bloated IDLE/resumable session when a matching conversation shrinks after client compaction.
+
+        Guards strictly on tenant, `has_tools`, and `system_hash` (or multi-turn explicit key) so lightweight
+        single-turn helper calls (e.g. title generation) never kill a resident main session.
+        """
+        if not policy.retire_on_compaction or not conv_root_key:
+            return False
+        cur_msg_count = len(req.messages)
+        cur_text_chars = self._estimate_request_chars(req)
+        req_sys_hash = req.system_prompt_hash()
+        old_sid = ""
+        removed_res = 0
+        async with self._meta_lock:
+            b = self._sticky_by_root.get(conv_root_key)
+            if b is None or b.api_token_id != req.api_token_id or not b.last_session_id:
+                return False
+            if b.last_has_tools != has_tools:
+                return False
+            if b.last_system_hash != req_sys_hash and not (
+                conv_root_explicit and (cur_msg_count >= 2 or (cur_msg_count == 1 and has_tools))
+            ):
+                return False
+            was_substantial = b.last_msg_count >= 4 or b.last_text_chars >= 6000
+            shrank_sharply = cur_msg_count < b.last_msg_count and (
+                cur_text_chars <= int(b.last_text_chars * 0.65)
+                or cur_msg_count <= max(2, b.last_msg_count // 2)
+            )
+            if not (was_substantial and shrank_sharply):
+                return False
+            old_sid = b.last_session_id
+            self._mark_session_retired_locked(old_sid)
+            for hk in [k for k, ref in self._resumable_by_history.items() if ref.session_id == old_sid]:
+                self._resumable_by_history.pop(hk, None)
+                removed_res += 1
+            if removed_res:
+                self._schedule_index_flush_locked()
+        closed_idle = await self._destroy_session(old_sid, cancel_first=False, expected_states={"IDLE"})
+        if closed_idle or removed_res:
+            self._cache_stats["compaction_retired"] += 1
+            log.info(
+                "Retired compacted session %s (closed_idle=%s removed_res=%d msgs=%d chars=%d)",
+                old_sid[:8],
+                closed_idle,
+                removed_res,
+                cur_msg_count,
+                cur_text_chars,
+            )
+            return True
+        return False
 
     @staticmethod
     def _is_account_disabled_exc(exc: AcpProcessError) -> bool:
@@ -1806,6 +2854,7 @@ class SessionManager:
     async def stream_turn(self, req: CanonicalRequest) -> AsyncIterator[TurnEvent]:
         """Execute or resume a single API request turn and yield streaming TurnEvents."""
         eff_settings = self._effective_prompt_settings(req)
+        eff_policy = self._current_session_policy()
 
         # 1) Fast path A: Resume an active suspended Virtual MCP tool call batch inside the SAME ACP turn.
         # INVARIANT: `sess.active_turn` (and its 5 usage counters) MUST survive across SUSPENDED_TOOL and NEVER be recreated here.
@@ -1822,7 +2871,7 @@ class SessionManager:
             sess.suspended_order = ()
             sess.suspended_signature = ()
             sess.suspended_anchor = ""
-            inner = self._consume_active_turn(sess, req)
+            inner = self._consume_active_turn(sess, req, session_policy=eff_policy)
             try:
                 async for ev in inner:
                     yield ev
@@ -1853,12 +2902,41 @@ class SessionManager:
         # Run optional coding-client prompt cleanup (WAF / client identity / tool scrubbing) ONCE.
         out_req, _ = await self._sanitize_request_for_outbound(req, eff_settings)
 
+        conv_root_key, conv_root_explicit = req.conversation_root_key()
+
         # 2) Fast path B: Multi-turn prefix reuse on an existing idle/resumable ACP session.
+        hit_kind_box: List[str] = []
+        miss_reason_box: List[str] = []
         reused_sess = await self._try_claim_idle_session(
             req,
             outbound_req=out_req,
             prompt_settings=eff_settings,
+            session_policy=eff_policy,
+            conv_root_key=conv_root_key,
+            conv_root_explicit=conv_root_explicit,
+            hit_kind_out=hit_kind_box,
+            miss_reason_out=miss_reason_box,
         )
+        sticky_account_id = ""
+        if reused_sess is not None:
+            hk_kind = hit_kind_box[0] if hit_kind_box else "mem_hit"
+            self._cache_stats[hk_kind] = self._cache_stats.get(hk_kind, 0) + 1
+            if eff_policy.account_sticky_mode == "strict" and reused_sess.account_id:
+                sticky_account_id = reused_sess.account_id
+        else:
+            miss_reason = miss_reason_box[0] if miss_reason_box else "ttl_expired_or_new"
+            if await self._maybe_retire_compacted_session(
+                req,
+                has_tools=bool(out_req.tools),
+                conv_root_key=conv_root_key,
+                conv_root_explicit=conv_root_explicit,
+                policy=eff_policy,
+            ):
+                miss_reason = "compaction_detected"
+            if len(req.messages) >= 2 and eff_policy.session_reuse != "off":
+                self._bump_miss_reason(miss_reason)
+            sticky_account_id = await self._lookup_sticky_account(conv_root_key, req.api_token_id, eff_policy)
+        sticky_strict = eff_policy.account_sticky_mode == "strict" and bool(sticky_account_id)
         ready_accts = self.account_manager.ready_account_count() if self.account_manager is not None else 1
         max_failover_attempts = min(3, ready_accts) if ready_accts >= 2 else 1
         max_total_attempts = min(32, max(max_failover_attempts, ready_accts)) if ready_accts >= 2 else 1
@@ -1869,20 +2947,43 @@ class SessionManager:
         for attempt_idx in range(max_total_attempts):
             sess = reused_sess if attempt_idx == 0 else None
             incremental = sess is not None
+            used_sticky_pin = False
 
-            # 3) Cold path: Spawn a fresh ACP session (excluding any account that failed with 0 output).
+            # 3) Cold path: Spawn a fresh ACP session (preferring sticky account when bound; excluding failed accounts).
             if sess is None:
                 attempted_acct: List[str] = []
                 attempted_epoch: List[int] = []
+                sticky_hit_box: List[bool] = []
                 try:
                     sess = await self._create_session(
                         req,
                         outbound_req=out_req,
                         prompt_settings=eff_settings,
+                        session_policy=eff_policy,
+                        sticky_account_id=sticky_account_id or None,
+                        sticky_strict=sticky_strict,
+                        sticky_hit_out=sticky_hit_box,
+                        conv_root_key=conv_root_key,
+                        conv_root_explicit=conv_root_explicit,
                         exclude_account_ids=failed_accounts if failed_accounts else None,
                         attempted_account_out=attempted_acct,
                         attempted_epoch_out=attempted_epoch,
                     )
+                    used_sticky_pin = bool(sticky_hit_box and sticky_hit_box[0])
+                    if attempt_idx == 0:
+                        if used_sticky_pin:
+                            self._cache_stats["sticky_cold_hit"] += 1
+                        else:
+                            self._cache_stats["cold_miss"] += 1
+                        if len(req.messages) >= 2 and eff_policy.session_reuse != "off":
+                            log.info(
+                                "Session cache miss [reason=%s reuse=%s sticky=%s acct=%s msgs=%d]",
+                                miss_reason,
+                                eff_policy.session_reuse,
+                                "hit" if used_sticky_pin else eff_policy.account_sticky_mode,
+                                sess.account_id,
+                                len(req.messages),
+                            )
                 except AcpProcessError as create_exc:
                     is_ban = self._is_account_disabled_exc(create_exc)
                     if is_ban and attempted_acct and self.account_manager is not None:
@@ -1899,7 +3000,11 @@ class SessionManager:
                     can_failover_create = (
                         is_ban and has_remaining_ready
                         if is_ban
-                        else (create_exc.code != 400 and non_ban_failovers + 1 < max_failover_attempts)
+                        else (
+                            (not (sticky_strict and attempted_acct and attempted_acct[0] == sticky_account_id))
+                            and create_exc.code != 400
+                            and non_ban_failovers + 1 < max_failover_attempts
+                        )
                     )
                     if attempted_acct and can_failover_create and attempt_idx + 1 < max_total_attempts:
                         if not is_ban:
@@ -1973,7 +3078,7 @@ class SessionManager:
                     tool_deque=sess.tool_deque,
                 )
 
-                inner = self._consume_active_turn(sess, req)
+                inner = self._consume_active_turn(sess, req, session_policy=eff_policy)
                 inner_owned = True
                 try:
                     async for ev in inner:
@@ -2013,8 +3118,10 @@ class SessionManager:
                     can_failover = (not emitted_any) and has_remaining_ready and (attempt_idx + 1 < max_total_attempts)
                 else:
                     can_failover_429 = (not is_rate_limit) or (rate_limit_failovers < 1)
+                    strict_pinned_here = sticky_strict and (used_sticky_pin or (reused_sess is not None and sess.account_id == sticky_account_id))
                     can_failover = (
                         (not emitted_any)
+                        and (not strict_pinned_here)
                         and turn_exc.code != 400
                         and can_failover_429
                         and (non_ban_failovers + 1 < max_failover_attempts)
@@ -2050,7 +3157,10 @@ class SessionManager:
         self,
         sess: ManagedSession,
         req: CanonicalRequest,
+        *,
+        session_policy: Optional[SessionPolicySettings] = None,
     ) -> AsyncIterator[TurnEvent]:
+        turn_policy = session_policy or self._current_session_policy()
         turn = sess.active_turn
         assert turn is not None
         suspended_for_tool = False
@@ -2382,13 +3492,24 @@ class SessionManager:
                         sess.suspended_anchor = susp_anchor
                         sess.last_used = time.monotonic()
                         sess.state = "SUSPENDED_TOOL"
+                        sess.state_seq += 1
                         for cid in sess.suspended_calls:
                             self._suspended_by_call_id[cid] = sess.session_id
-                        sess.suspended_watchdog = asyncio.create_task(
-                            self._suspended_watchdog(sess.session_id, self.config.tool_wait_timeout),
-                            name=f"acp-tool-watchdog-{sess.session_id[:8]}",
-                        )
+                        if turn_policy.tool_wait_timeout > 0:
+                            sess.suspended_watchdog = asyncio.create_task(
+                                self._suspended_watchdog(sess.session_id, turn_policy.tool_wait_timeout),
+                                name=f"acp-tool-watchdog-{sess.session_id[:8]}",
+                            )
+                        else:
+                            sess.suspended_watchdog = None
                         suspended_for_tool = True
+                    with anyio.CancelScope(shield=True):
+                        await self._record_sticky_binding(
+                            sess,
+                            req,
+                            policy=turn_policy,
+                            extra_messages=1,
+                        )
                     yield TurnEvent(
                         kind="tool_calls",
                         tool_calls=batch_records,
@@ -2637,7 +3758,7 @@ class SessionManager:
                         tr_err_steps,
                         final_client_usage.total_prompt_tokens,
                         final_client_usage.total_completion_tokens,
-                        self.config.session_reuse,
+                        turn_policy.session_reuse,
                     )
                     self._record_usage_meta(
                         sess.session_id,
@@ -2649,68 +3770,86 @@ class SessionManager:
                         last_step_index=sess.last_transcript_step_index,
                         last_byte_offset=sess.last_transcript_byte_offset,
                     )
-                    reuse_mode = self.config.session_reuse
+                    reuse_mode = turn_policy.session_reuse
                     sess.active_turn = None
                     sess.proc.detach_session_deque(sess.session_id)
                     sess.last_used = time.monotonic()
+
+                    await self._record_sticky_binding(
+                        sess,
+                        req,
+                        policy=turn_policy,
+                        extra_assistant_chars=len(final_assistant_text),
+                        extra_messages=1,
+                    )
 
                     if reuse_mode == "off":
                         # Pure stateless mode: zero history hashing CPU and zero IDLE worker RAM.
                         completed = True
                         await self._destroy_session(sess.session_id, cancel_first=False)
                     else:
+                        inc_thought = not turn_policy.allow_thought_inplace_switch
                         if self._estimate_request_chars(req) + len(final_assistant_text) >= 65536:
                             history_key = await asyncio.to_thread(
-                                req.full_history_hash, assistant_text=final_assistant_text
+                                req.full_history_hash,
+                                assistant_text=final_assistant_text,
+                                include_thought_level=inc_thought,
+                                normalize_assistant_ws=True,
                             )
                         else:
-                            history_key = req.full_history_hash(assistant_text=final_assistant_text)
+                            history_key = req.full_history_hash(
+                                assistant_text=final_assistant_text,
+                                include_thought_level=inc_thought,
+                                normalize_assistant_ws=True,
+                            )
 
                         if reuse_mode == "resume":
                             resumable_ref: Optional[_ResumableSessionRef] = None
                             acct_epoch = 0
+                            orig_gen = 0
+                            pending_registered = False
                             async with self._meta_lock:
-                                if sess.state != "CLOSED" and not self._stopped:
+                                if (
+                                    sess.state != "CLOSED"
+                                    and not self._stopped
+                                    and sess.session_id not in self._retired_session_ids
+                                    and self._effective_resume_ttl(turn_policy) > 0
+                                ):
                                     acct_epoch = self._account_epochs.get(sess.account_id, 0)
-                                    resumable_ref = _ResumableSessionRef(
-                                        session_id=sess.session_id,
-                                        account_id=sess.account_id,
-                                        model=sess.model,
-                                        thought_level=sess.thought_level,
-                                        requested_thought_level=sess.requested_thought_level,
-                                        has_tools=sess.has_tools,
-                                        tools_fingerprint=sess.tools_fingerprint,
-                                        tool_choice_mode=sess.tool_choice_mode,
-                                        tool_choice_name=sess.tool_choice_name,
-                                        last_transcript_step_index=sess.last_transcript_step_index,
-                                        last_transcript_byte_offset=sess.last_transcript_byte_offset,
-                                        prompt_settings=sess.prompt_settings,
-                                        api_token_id=sess.api_token_id,
-                                    )
+                                    orig_gen = self._resumable_gen
+                                    resumable_ref = self._build_resumable_ref_locked(sess)
+                                    self._pending_demotions[sess.session_id] = (history_key, acct_epoch, orig_gen, resumable_ref)
+                                    pending_registered = True
                                 completed = True
                             # Always close the live worker FIRST before publishing the resumable disk ref,
                             # so a concurrent follow-up turn cannot resume the same session_id mid-close.
-                            await self._destroy_session(
-                                sess.session_id,
-                                cancel_first=False,
-                                expected_session=sess,
-                            )
-                            if resumable_ref is not None:
-                                async with self._meta_lock:
-                                    if (
-                                        not self._stopped
-                                        and self._account_epochs.get(resumable_ref.account_id, 0) == acct_epoch
-                                    ):
-                                        self._resumable_by_history[history_key] = resumable_ref
-                                        self._resumable_by_history.move_to_end(history_key)
-                                        cap_res = max(256, int(self.config.max_sessions) * 4)
-                                        while len(self._resumable_by_history) > cap_res:
-                                            self._resumable_by_history.popitem(last=False)
+                            destroyed_res = False
+                            with anyio.CancelScope(shield=True):
+                                try:
+                                    destroyed_res = await self._destroy_session(
+                                        sess.session_id,
+                                        cancel_first=False,
+                                        expected_session=sess,
+                                    )
+                                finally:
+                                    if pending_registered:
+                                        async with self._meta_lock:
+                                            if destroyed_res and resumable_ref is not None:
+                                                self._publish_demoted_ref_locked(
+                                                    history_key,
+                                                    resumable_ref,
+                                                    acct_epoch=acct_epoch,
+                                                    orig_gen=orig_gen,
+                                                    increment_demoted=False,
+                                                )
+                                            else:
+                                                self._pending_demotions.pop(sess.session_id, None)
                         else:
                             displaced_idle_sid: Optional[str] = None
                             async with self._meta_lock:
                                 if sess.state != "CLOSED":
                                     sess.state = "IDLE"
+                                    sess.state_seq += 1
                                     sess.history_hash = history_key
                                     prev_sid = self._idle_by_history.get(history_key)
                                     if prev_sid and prev_sid != sess.session_id:

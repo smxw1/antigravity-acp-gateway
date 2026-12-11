@@ -23,6 +23,7 @@ from .login_flow import LoginFlowManager
 from .panel_auth import PanelAuthManager, extract_panel_bearer
 from .prompt_sanitizer import PromptSettingsStore
 from .session_manager import SessionManager
+from .session_policy import SessionPolicyStore
 from .stats import StatsCollector
 
 log = logging.getLogger("agw_acp.panel")
@@ -129,10 +130,12 @@ def build_panel_router(
     log_buffer: InMemoryLogBuffer,
     stats_collector: Optional[StatsCollector] = None,
     prompt_settings: Optional[PromptSettingsStore] = None,
+    session_policy: Optional[SessionPolicyStore] = None,
     api_tokens: Optional[ApiTokenStore] = None,
 ) -> APIRouter:
     router = APIRouter()
     eff_prompt_settings = prompt_settings or sessions.prompt_settings
+    eff_session_policy = session_policy or sessions.session_policy
     eff_api_tokens = api_tokens or ApiTokenStore(master_api_key=config.api_key, file_path=None)
 
     # ------------------------------------------------------------------
@@ -443,6 +446,7 @@ def build_panel_router(
         flows = await login_flows.list_flows()
         active_flows = sum(1 for f in flows if f["status"] in ("starting", "awaiting_callback", "exchanging"))
         ps = eff_prompt_settings.get()
+        sp = eff_session_policy.get()
         return JSONResponse(
             {
                 "version": __version__,
@@ -457,7 +461,16 @@ def build_panel_router(
                     "default_model": config.default_model,
                     "default_thought_level": config.default_thought_level,
                     "always_stream_usage": config.always_stream_usage,
-                    "session_reuse": config.session_reuse,
+                    "session_profile": sp.profile,
+                    "session_reuse": sp.session_reuse,
+                    "account_sticky_mode": sp.account_sticky_mode,
+                    "account_sticky_ttl": sp.account_sticky_ttl,
+                    "resume_session_ttl": sp.resume_session_ttl,
+                    "max_idle_sessions": sp.max_idle_sessions,
+                    "min_available_memory_mib": sp.min_available_memory_mib,
+                    "allow_thought_inplace_switch": sp.allow_thought_inplace_switch,
+                    "persist_session_index": sp.persist_session_index,
+                    "retire_on_compaction": sp.retire_on_compaction,
                     "waf_rewrite_enabled": ps.waf_rewrite_enabled,
                     "client_identity_mode": ps.client_identity_mode,
                     "sanitize_tools_description": ps.sanitize_tools_description,
@@ -468,8 +481,8 @@ def build_panel_router(
                     "disable_dbus": config.disable_dbus,
                     "global_proxy_masked": mask_proxy_url(config.proxy_url),
                     "max_sessions": config.max_sessions,
-                    "idle_session_ttl": config.idle_session_ttl,
-                    "tool_wait_timeout": config.tool_wait_timeout,
+                    "idle_session_ttl": sp.idle_session_ttl,
+                    "tool_wait_timeout": sp.tool_wait_timeout,
                     "system_prompt_mode": config.system_prompt_mode,
                 },
             }
@@ -510,6 +523,70 @@ def build_panel_router(
             log.error("Failed to remove prompt_settings.json on reset: %s", exc)
             return JSONResponse(status_code=500, content={"detail": "重置提示词清理配置失败"})
         return JSONResponse(eff_prompt_settings.describe())
+
+    @router.get("/panel/session-settings")
+    async def panel_get_session_settings(request: Request) -> JSONResponse:
+        auth_err = panel_auth.require_auth(request)
+        if auth_err is not None:
+            return auth_err
+        return JSONResponse({**eff_session_policy.describe(), "sessions": sessions.stats_snapshot()})
+
+    @router.put("/panel/session-settings")
+    async def panel_update_session_settings(request: Request) -> JSONResponse:
+        auth_err = panel_auth.require_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body, err = await _read_panel_json(request, max_bytes=16 * 1024)
+        if err is not None or body is None:
+            return err  # type: ignore[return-value]
+        patch = dict(body)
+        raw_flush = patch.pop("flush_idle", False)
+        if not isinstance(raw_flush, bool):
+            return JSONResponse(status_code=400, content={"detail": "字段 flush_idle 必须是布尔值"})
+        try:
+            await asyncio.to_thread(eff_session_policy.update, patch)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except OSError as exc:
+            log.error("Failed to persist session_settings.json: %s", exc)
+            return JSONResponse(status_code=500, content={"detail": "保存会话缓存策略失败"})
+        flushed: Optional[Dict[str, int]] = None
+        if raw_flush:
+            flushed = await sessions.flush_idle_sessions()
+        resp_body: Dict[str, Any] = {**eff_session_policy.describe(), "sessions": sessions.stats_snapshot()}
+        if flushed is not None:
+            resp_body["flushed"] = flushed
+        return JSONResponse(resp_body)
+
+    @router.post("/panel/session-settings/reset")
+    async def panel_reset_session_settings(request: Request) -> JSONResponse:
+        auth_err = panel_auth.require_auth(request)
+        if auth_err is not None:
+            return auth_err
+        try:
+            await asyncio.to_thread(eff_session_policy.reset)
+        except OSError as exc:
+            log.error("Failed to remove session_settings.json on reset: %s", exc)
+            return JSONResponse(status_code=500, content={"detail": "重置会话缓存策略失败"})
+        return JSONResponse({**eff_session_policy.describe(), "sessions": sessions.stats_snapshot()})
+
+    @router.post("/panel/sessions/flush-idle")
+    async def panel_flush_idle_sessions(request: Request) -> JSONResponse:
+        auth_err = panel_auth.require_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body, err = await _read_panel_json(request, max_bytes=4 * 1024)
+        if err is not None or body is None:
+            return err  # type: ignore[return-value]
+        include_resumable = body.get("include_resumable", False)
+        include_sticky = body.get("include_sticky", False)
+        if not isinstance(include_resumable, bool) or not isinstance(include_sticky, bool):
+            return JSONResponse(status_code=400, content={"detail": "include_resumable 和 include_sticky 必须是布尔值"})
+        res = await sessions.flush_idle_sessions(
+            include_resumable=include_resumable,
+            include_sticky=include_sticky,
+        )
+        return JSONResponse({"flushed": res, "sessions": sessions.stats_snapshot()})
 
     @router.get("/panel/tokens")
     async def panel_list_api_tokens(request: Request) -> JSONResponse:

@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import anyio
@@ -735,13 +735,20 @@ class AccountManager:
         self,
         *,
         preferred_account_id: Optional[str] = None,
+        sticky_account_id: Optional[str] = None,
+        sticky_strict: bool = False,
         active_counts: Optional[Mapping[str, int]] = None,
+        busy_counts: Optional[Mapping[str, int]] = None,
         exclude_account_ids: Optional[Iterable[str]] = None,
+        sticky_hit_out: Optional[List[bool]] = None,
     ) -> Tuple[str, AcpProcessPool]:
-        """Select a healthy, least-loaded account pool (with round-robin tie-breaking and 429 cooldown avoidance)."""
+        """Select a healthy, least-loaded account pool with optional multi-turn sticky affinity and cooldown avoidance."""
         excluded = set(exclude_account_ids or ())
         counts = active_counts or {}
+        busy = busy_counts if busy_counts is not None else counts
         now_m = time.monotonic()
+        if sticky_hit_out is not None:
+            sticky_hit_out[:] = [False]
         async with self._lock:
             if preferred_account_id:
                 req_id = validate_account_id(preferred_account_id)
@@ -753,6 +760,23 @@ class AccountManager:
                 if req_id == DEFAULT_ACCOUNT_ID and not self._accounts:
                     return DEFAULT_ACCOUNT_ID, self._default_pool
                 raise AcpProcessError(f"Unknown account {req_id!r}", code=404)
+
+            if sticky_account_id:
+                try:
+                    sid_norm = validate_account_id(sticky_account_id)
+                except ValueError:
+                    sid_norm = ""
+                if sid_norm and sid_norm not in excluded:
+                    s_rec = self._accounts.get(sid_norm)
+                    if s_rec is not None and s_rec.enabled and s_rec.status == "ready":
+                        if sticky_strict or self._cooldown_until.get(s_rec.account_id, 0.0) <= now_m:
+                            if sticky_hit_out is not None:
+                                sticky_hit_out[:] = [True]
+                            return s_rec.account_id, self._get_or_create_pool_locked(s_rec)
+                    elif sid_norm == DEFAULT_ACCOUNT_ID and not self._accounts:
+                        if sticky_hit_out is not None:
+                            sticky_hit_out[:] = [True]
+                        return DEFAULT_ACCOUNT_ID, self._default_pool
 
             if not self._accounts:
                 return DEFAULT_ACCOUNT_ID, self._default_pool
@@ -767,11 +791,11 @@ class AccountManager:
                 # Prefer accounts not currently in transient 429/error cooldown.
                 healthy = [rec for rec in candidates if self._cooldown_until.get(rec.account_id, 0.0) <= now_m]
                 if healthy:
-                    # Rotate by round-robin cursor, then pick the least-loaded candidate (ties preserve RR order).
+                    # Rotate by round-robin cursor, preferring fewest busy turns first, then total resident sessions.
                     n = len(healthy)
                     start = self._rr_cursor % n
                     rotated = healthy[start:] + healthy[:start]
-                    chosen = min(rotated, key=lambda r: counts.get(r.account_id, 0))
+                    chosen = min(rotated, key=lambda r: (busy.get(r.account_id, 0), counts.get(r.account_id, 0)))
                     self._rr_cursor += 1
                 else:
                     # All candidates in cooldown: distribute by active load first, then soonest expiry (prevents stampede).
@@ -780,7 +804,11 @@ class AccountManager:
                     rotated = candidates[start:] + candidates[:start]
                     chosen = min(
                         rotated,
-                        key=lambda r: (counts.get(r.account_id, 0), self._cooldown_until.get(r.account_id, 0.0)),
+                        key=lambda r: (
+                            busy.get(r.account_id, 0),
+                            counts.get(r.account_id, 0),
+                            self._cooldown_until.get(r.account_id, 0.0),
+                        ),
                     )
                     self._rr_cursor += 1
                 return chosen.account_id, self._get_or_create_pool_locked(chosen)
@@ -2080,6 +2108,16 @@ class AccountManager:
             "total_limited": total_limited,
             "error_accounts": error_accounts,
             "rows": sorted(rows_by_group.values(), key=lambda r: -(r["lt_1h"] + r["h1_to_5h"] + r["gt_5h"])),
+        }
+
+    def ready_account_ids_snapshot(self) -> Optional[Set[str]]:
+        """Return IDs of enabled and ready accounts when multi-account entries exist, else None."""
+        if not self._accounts:
+            return None
+        return {
+            aid
+            for aid, rec in self._accounts.items()
+            if rec.enabled and rec.status == "ready"
         }
 
     def status_snapshot(self) -> Dict[str, Any]:

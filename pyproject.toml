@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-acp-gateway"
-version = "0.2.0"
+version = "0.3.0"
 description = "OpenAI, Anthropic, and Gemini API gateway backed by official Google Antigravity CLI (agy acp) with clean-room process isolation, suspended virtual MCP tool bridging, multi-account pool, and web control panel."
 requires-python = ">=3.11"
 dependencies = [

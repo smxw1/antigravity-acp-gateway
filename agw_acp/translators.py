@@ -371,6 +371,56 @@ class ToolResultItem:
     is_error: bool = False
 
 
+def sanitize_client_session_key(raw: Any) -> str:
+    """Normalize an optional client-supplied session affinity key (strip whitespace/control chars, max 256 chars)."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(ch for ch in raw.strip() if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    return cleaned[:256]
+
+
+def _compact_b64_digest(raw_b64: Any) -> str:
+    """Return the 16-hex SHA-256 prefix matching ImageBlock.data_b64 without full base64 decoding."""
+    if not isinstance(raw_b64, str) or not raw_b64:
+        return "omitted"
+    compact = "".join(raw_b64.split())
+    if not compact:
+        return "omitted"
+    return hashlib.sha256(compact.encode("ascii", errors="ignore")).hexdigest()[:16]
+
+
+def _extract_openai_image_digest(part: Dict[str, Any]) -> str:
+    img_obj = part.get("image_url")
+    url = img_obj.get("url") if isinstance(img_obj, dict) else (img_obj if isinstance(img_obj, str) else "")
+    if not isinstance(url, str) or not url:
+        return "omitted"
+    comma = url.find(",")
+    return _compact_b64_digest(url[comma + 1 :] if comma >= 0 else url)
+
+
+def _canonical_msg_hash_entry(m: "CanonicalMessage", *, normalize_assistant_ws: bool = False) -> Dict[str, Any]:
+    if m.image_digests:
+        digests = list(m.image_digests)
+    else:
+        digests = [hashlib.sha256(img.data_b64.encode("ascii")).hexdigest()[:16] for img in m.images]
+    text_val = m.hash_text if m.hash_text is not None else m.text
+    if normalize_assistant_ws and m.role == "assistant":
+        text_val = text_val.rstrip()
+    return {
+        "role": m.role,
+        "text": text_val,
+        "images": digests,
+        "tool_calls": [
+            {"id": tc.call_id, "name": tc.name, "args": tc.arguments}
+            for tc in m.tool_calls
+        ],
+        "tool_results": [
+            {"id": tr.call_id, "content": tr.content, "err": tr.is_error}
+            for tr in m.tool_results
+        ],
+    }
+
+
 @dataclass(frozen=True)
 class CanonicalMessage:
     """Normalized chat message across OpenAI and Anthropic formats."""
@@ -380,6 +430,10 @@ class CanonicalMessage:
     images: Tuple[ImageBlock, ...] = ()
     tool_calls: Tuple[ToolCallRecord, ...] = ()
     tool_results: Tuple[ToolResultItem, ...] = ()
+    # Original 16-hex SHA-256 image digests captured BEFORE `history_keep_images` pruning for stable prefix hashing.
+    image_digests: Tuple[str, ...] = ()
+    # Exact inbound text excluding only gateway-inserted `[historical image omitted]` placeholders (None when no image pruned).
+    hash_text: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -404,44 +458,68 @@ class CanonicalRequest:
     response_format_instruction: str = ""
     all_tools: Tuple[ToolDef, ...] = ()
     api_token_id: str = ""
+    client_session_key: str = ""
 
-    def prefix_hash(self) -> str:
+    def system_prompt_hash(self) -> str:
+        """Return a short SHA-256 digest of the trimmed system prompt (zero plaintext retention)."""
+        return hashlib.sha256(self.system_prompt.strip().encode("utf-8")).hexdigest()[:16]
+
+    def conversation_root_key(self) -> Tuple[str, bool]:
+        """Return `(sha256_hex, is_explicit)` tenant-scoped key for multi-turn account stickiness.
+
+        Single-turn requests without an explicit client session key return `("", False)` so one-off
+        calls stay evenly load-balanced across accounts.
+        """
+        explicit_key = sanitize_client_session_key(self.client_session_key)
+        if explicit_key:
+            blob = json.dumps(["explicit", self.api_token_id, explicit_key], ensure_ascii=False)
+            return hashlib.sha256(blob.encode("utf-8")).hexdigest(), True
+        if len(self.messages) < 2:
+            return "", False
+        for m in self.messages:
+            if m.role != "user":
+                continue
+            entry = _canonical_msg_hash_entry(m, normalize_assistant_ws=False)
+            if entry["text"].strip() or entry["images"]:
+                blob = json.dumps(
+                    ["first_user", self.api_token_id, entry["text"].strip(), entry["images"]],
+                    ensure_ascii=False,
+                )
+                return hashlib.sha256(blob.encode("utf-8")).hexdigest(), False
+        return "", False
+
+    def prefix_hash(
+        self,
+        *,
+        include_thought_level: bool = True,
+        normalize_assistant_ws: bool = False,
+    ) -> str:
         """Hash everything before the final user message for multi-turn session reuse."""
         if not self.messages:
             return ""
-        prefix = [
-            {
-                "role": m.role,
-                "text": m.text,
-                "images": [hashlib.sha256(img.data_b64.encode("ascii")).hexdigest()[:16] for img in m.images],
-                "tool_calls": [
-                    {"id": tc.call_id, "name": tc.name, "args": tc.arguments}
-                    for tc in m.tool_calls
-                ],
-                "tool_results": [
-                    {"id": tr.call_id, "content": tr.content, "err": tr.is_error}
-                    for tr in m.tool_results
-                ],
-            }
-            for m in self.messages[:-1]
-        ]
-        blob = json.dumps(
-            {
-                "model": self.model_spec.acp_model,
-                "thought_level": self.model_spec.thought_level,
-                "system": self.system_prompt,
-                "tools": self.tools_fingerprint,
-                "tool_choice": [self.tool_choice_mode, self.tool_choice_name],
-                "response_format": self.response_format_instruction,
-                "api_token_id": self.api_token_id,
-                "prefix": prefix,
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        )
+        prefix = [_canonical_msg_hash_entry(m, normalize_assistant_ws=normalize_assistant_ws) for m in self.messages[:-1]]
+        payload: Dict[str, Any] = {
+            "model": self.model_spec.acp_model,
+            "system": self.system_prompt,
+            "tools": self.tools_fingerprint,
+            "tool_choice": [self.tool_choice_mode, self.tool_choice_name],
+            "response_format": self.response_format_instruction,
+            "api_token_id": self.api_token_id,
+            "prefix": prefix,
+        }
+        if include_thought_level:
+            payload["thought_level"] = self.model_spec.thought_level
+        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
-    def full_history_hash(self, assistant_text: str = "", assistant_tool_calls: Sequence[ToolCallRecord] = ()) -> str:
+    def full_history_hash(
+        self,
+        assistant_text: str = "",
+        assistant_tool_calls: Sequence[ToolCallRecord] = (),
+        *,
+        include_thought_level: bool = True,
+        normalize_assistant_ws: bool = False,
+    ) -> str:
         """Hash the full conversation state AFTER appending the assistant turn (used to key idle sessions)."""
         all_msgs = list(self.messages) + [
             CanonicalMessage(
@@ -450,36 +528,19 @@ class CanonicalRequest:
                 tool_calls=tuple(assistant_tool_calls),
             )
         ]
-        serialized = [
-            {
-                "role": m.role,
-                "text": m.text,
-                "images": [hashlib.sha256(img.data_b64.encode("ascii")).hexdigest()[:16] for img in m.images],
-                "tool_calls": [
-                    {"id": tc.call_id, "name": tc.name, "args": tc.arguments}
-                    for tc in m.tool_calls
-                ],
-                "tool_results": [
-                    {"id": tr.call_id, "content": tr.content, "err": tr.is_error}
-                    for tr in m.tool_results
-                ],
-            }
-            for m in all_msgs
-        ]
-        blob = json.dumps(
-            {
-                "model": self.model_spec.acp_model,
-                "thought_level": self.model_spec.thought_level,
-                "system": self.system_prompt,
-                "tools": self.tools_fingerprint,
-                "tool_choice": [self.tool_choice_mode, self.tool_choice_name],
-                "response_format": self.response_format_instruction,
-                "api_token_id": self.api_token_id,
-                "prefix": serialized,
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        )
+        serialized = [_canonical_msg_hash_entry(m, normalize_assistant_ws=normalize_assistant_ws) for m in all_msgs]
+        payload: Dict[str, Any] = {
+            "model": self.model_spec.acp_model,
+            "system": self.system_prompt,
+            "tools": self.tools_fingerprint,
+            "tool_choice": [self.tool_choice_mode, self.tool_choice_name],
+            "response_format": self.response_format_instruction,
+            "api_token_id": self.api_token_id,
+            "prefix": serialized,
+        }
+        if include_thought_level:
+            payload["thought_level"] = self.model_spec.thought_level
+        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -1301,7 +1362,9 @@ def parse_openai_request(
         if role == "user":
             content = msg.get("content")
             text_chunks: List[str] = []
+            omitted_chunk_indices: set[int] = set()
             images: List[ImageBlock] = []
+            image_digests: List[str] = []
             if isinstance(content, str):
                 text_chunks.append(content)
             elif isinstance(content, list):
@@ -1316,7 +1379,9 @@ def parse_openai_request(
                                 and msg_idx < last_user_idx
                                 and (msg_idx, part_idx) not in kept_hist_image_coords
                             ):
+                                omitted_chunk_indices.add(len(text_chunks))
                                 text_chunks.append("[historical image omitted]")
+                                image_digests.append(_extract_openai_image_digest(part))
                                 continue
                             img_obj = part.get("image_url")
                             if isinstance(img_obj, dict):
@@ -1340,6 +1405,7 @@ def parse_openai_request(
                             if total_image_bytes > max_total_image_bytes:
                                 raise ValueError(f"Total image payload exceeds {max_total_image_bytes} bytes")
                             images.append(img_blk)
+                            image_digests.append(_compact_b64_digest(img_blk.data_b64))
                         else:
                             extracted = _extract_text_from_block(part)
                             if extracted is not None:
@@ -1351,6 +1417,12 @@ def parse_openai_request(
                     role="user",
                     text="\n".join(text_chunks),
                     images=tuple(images),
+                    image_digests=tuple(image_digests),
+                    hash_text=(
+                        "\n".join(c for i, c in enumerate(text_chunks) if i not in omitted_chunk_indices)
+                        if omitted_chunk_indices
+                        else None
+                    ),
                 )
             )
             continue
@@ -1624,7 +1696,9 @@ def parse_anthropic_request(
 
         if role == "user":
             text_parts = []
+            omitted_part_indices: set[int] = set()
             images: List[ImageBlock] = []
+            image_digests: List[str] = []
             tresults: List[ToolResultItem] = []
             if isinstance(content, str):
                 text_parts.append(content)
@@ -1640,6 +1714,9 @@ def parse_anthropic_request(
                                 and msg_idx < last_user_idx
                                 and (msg_idx, part_idx) not in kept_hist_image_coords
                             ):
+                                src_skip = block.get("source") if isinstance(block.get("source"), dict) else {}
+                                image_digests.append(_compact_b64_digest(src_skip.get("data")))
+                                omitted_part_indices.add(len(text_parts))
                                 text_parts.append("[historical image omitted]")
                                 continue
                             src = block.get("source") if isinstance(block.get("source"), dict) else {}
@@ -1660,6 +1737,7 @@ def parse_anthropic_request(
                             if total_image_bytes > max_total_image_bytes:
                                 raise ValueError(f"Total image payload exceeds {max_total_image_bytes} bytes")
                             images.append(img_blk)
+                            image_digests.append(_compact_b64_digest(img_blk.data_b64))
                         elif btype == "tool_result":
                             tid = str(block.get("tool_use_id") or "").strip()
                             if not tid:
@@ -1685,6 +1763,12 @@ def parse_anthropic_request(
                         text="\n".join(text_parts),
                         images=tuple(images),
                         tool_results=tuple(tresults),
+                        image_digests=tuple(image_digests),
+                        hash_text=(
+                            "\n".join(c for i, c in enumerate(text_parts) if i not in omitted_part_indices)
+                            if omitted_part_indices
+                            else None
+                        ),
                     )
                 )
             continue
@@ -2020,7 +2104,9 @@ def parse_gemini_request(
 
         if role in ("user", "function", "tool"):
             text_parts = []
+            omitted_part_indices: set[int] = set()
             images: List[ImageBlock] = []
+            image_digests: List[str] = []
             tresults: List[ToolResultItem] = []
             for part_idx, part in enumerate(parts):
                 if isinstance(part, str):
@@ -2087,6 +2173,8 @@ def parse_gemini_request(
                         and msg_idx < last_user_idx
                         and (msg_idx, part_idx) not in kept_hist_image_coords
                     ):
+                        image_digests.append(_compact_b64_digest(raw_b64))
+                        omitted_part_indices.add(len(text_parts))
                         text_parts.append("[historical image omitted]")
                         continue
                     img_blk, decoded_len = _validate_base64_image(base_mt, raw_b64, max_image_bytes)
@@ -2097,6 +2185,7 @@ def parse_gemini_request(
                     if total_image_bytes > max_total_image_bytes:
                         raise ValueError(f"Total image payload exceeds {max_total_image_bytes} bytes")
                     images.append(img_blk)
+                    image_digests.append(_compact_b64_digest(img_blk.data_b64))
                     continue
 
                 if isinstance(part.get("fileData"), dict) or isinstance(part.get("file_data"), dict):
@@ -2115,6 +2204,12 @@ def parse_gemini_request(
                         text="\n".join(text_parts),
                         images=tuple(images),
                         tool_results=tuple(tresults),
+                        image_digests=tuple(image_digests),
+                        hash_text=(
+                            "\n".join(c for i, c in enumerate(text_parts) if i not in omitted_part_indices)
+                            if omitted_part_indices
+                            else None
+                        ),
                     )
                 )
             continue

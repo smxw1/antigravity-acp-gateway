@@ -30,6 +30,7 @@ from .panel_auth import PanelAuthManager
 from .panel_routes import build_panel_router
 from .prompt_sanitizer import PromptProtectionSettings, PromptSettingsStore
 from .session_manager import SessionManager, TurnEvent, classify_upstream_error_code
+from .session_policy import SessionPolicyStore, session_policy_from_config
 from .stats import StatsCollector
 from .translators import (
     AnthropicSSEEncoder,
@@ -52,6 +53,7 @@ from .translators import (
     map_acp_stop_reason_openai,
     parse_anthropic_request,
     parse_gemini_request,
+    sanitize_client_session_key,
     parse_openai_request,
 )
 from .virtual_mcp import VirtualMCPServer
@@ -396,6 +398,10 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         allow_anonymous=is_loopback,
         file_path=cfg.data_dir / "api_tokens.json",
     )
+    session_policy = SessionPolicyStore(
+        session_policy_from_config(cfg),
+        file_path=cfg.data_dir / "session_settings.json",
+    )
     account_manager = AccountManager(cfg, pool, stats_collector=stats_collector)
     sessions = SessionManager(
         cfg,
@@ -403,6 +409,7 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         virtual_mcp,
         account_manager=account_manager,
         prompt_settings=prompt_settings,
+        session_policy=session_policy,
     )
     account_manager.set_teardown_hook(sessions.destroy_sessions_for_account)
     storage_cleaner = StorageCleanupScheduler(
@@ -493,6 +500,7 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
     app.state.virtual_mcp = virtual_mcp
     app.state.sessions = sessions
     app.state.prompt_settings = prompt_settings
+    app.state.session_policy = session_policy
     app.state.api_tokens = api_tokens
 
     # In loopback no-auth mode, defend against browser DNS-rebinding and cross-site CSRF
@@ -560,6 +568,7 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
             log_buffer=log_buffer,
             stats_collector=stats_collector,
             prompt_settings=prompt_settings,
+            session_policy=session_policy,
             api_tokens=api_tokens,
         )
     )
@@ -582,13 +591,35 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         err, _, _ = _authenticate_api_request(request, protocol)
         return err
 
-    def _apply_token_policy(canon: CanonicalRequest, token_entry: Optional[ApiTokenEntry]) -> CanonicalRequest:
-        if token_entry is None:
+    def _extract_client_session_key(request: Request, body: Any, protocol: str) -> str:
+        hdr_key = sanitize_client_session_key(request.headers.get("x-acp-session-key"))
+        if hdr_key:
+            return hdr_key
+        if isinstance(body, dict):
+            if protocol == "openai":
+                return sanitize_client_session_key(body.get("prompt_cache_key"))
+            if protocol == "anthropic":
+                meta = body.get("metadata")
+                if isinstance(meta, dict):
+                    return sanitize_client_session_key(meta.get("user_id"))
+        return ""
+
+    def _apply_token_policy(
+        canon: CanonicalRequest,
+        token_entry: Optional[ApiTokenEntry],
+        *,
+        client_session_key: str = "",
+    ) -> CanonicalRequest:
+        tok_id = ""
+        if token_entry is not None:
+            api_tokens.record_hit(token_entry.token_id)
+            tok_id = token_entry.token_id
+        if not tok_id and not client_session_key:
             return canon
-        api_tokens.record_hit(token_entry.token_id)
         return replace(
             canon,
-            api_token_id=token_entry.token_id,
+            api_token_id=tok_id or canon.api_token_id,
+            client_session_key=client_session_key or canon.client_session_key,
         )
 
     @app.get("/healthz")
@@ -709,7 +740,11 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         except ValueError as exc:
             _log_invalid_request(request, body, exc)
             return _openai_error(400, str(exc), "invalid_request_error")
-        canon = _apply_token_policy(canon, token_entry)
+        canon = _apply_token_policy(
+            canon,
+            token_entry,
+            client_session_key=_extract_client_session_key(request, body, "openai"),
+        )
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         if canon.stream:
@@ -774,7 +809,11 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         except ValueError as exc:
             _log_invalid_request(request, body, exc)
             return _anthropic_error(400, str(exc), "invalid_request_error")
-        canon = _apply_token_policy(canon, token_entry)
+        canon = _apply_token_policy(
+            canon,
+            token_entry,
+            client_session_key=_extract_client_session_key(request, body, "anthropic"),
+        )
 
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
         if canon.stream:
@@ -951,7 +990,11 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         except ValueError as exc:
             _log_invalid_request(request, body, exc)
             return _gemini_error(400, str(exc))
-        canon = _apply_token_policy(canon, token_entry)
+        canon = _apply_token_policy(
+            canon,
+            token_entry,
+            client_session_key=_extract_client_session_key(request, body, "gemini"),
+        )
 
         response_id = f"resp_{uuid.uuid4().hex[:24]}"
         if is_stream:

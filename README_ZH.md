@@ -33,14 +33,16 @@
 ## 核心特性
 
 - **三协议原生兼容**：
-  - **OpenAI**：`POST /v1/chat/completions`、`POST /v1/responses`、`GET /v1/models`（支持流式 SSE、思考链 `reasoning_content`、工具调用、多模态图片、自动回传 `usage`）。
+  - **OpenAI**：`POST /v1/chat/completions`、`GET /v1/models`（支持流式 SSE、思考链 `reasoning_content`、工具调用、多模态图片、自动回传 `usage`）。
   - **Anthropic**：`POST /v1/messages`、`GET /v1/models`（支持 `thinking`、流式 SSE 事件、并行 `tool_use` / `tool_result`）。
   - **Gemini**：`POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`、`GET /v1beta/models`。
 - **官方原版 `agy acp` 洁净隔离（零二进制补丁）**：
   - 直接运行经 SHA-512 校验的官方原版 `agy` 二进制（已实测适配至 `1.5.26`）。
   - 按账号独立隔离 `HOME`、`XDG_*`、`--gemini-dir` 与无内置工具的 `minimal-gateway` 自定义 Agent（`tools: []`，杜绝容器本地命令误执行）。
   - 子进程自动剥离继承的 `GEMINI_*` / `GOOGLE_*` / `GCLOUD_*` / `VERTEX_*` / `CLIPROXYAPI_*` 及网关密钥，强制 `--disable-telemetry`、`--include-default-customizations=false`，并自动协商标准 ACP `systemPrompt` 能力（向下兼容 `_meta.antigravity.systemPrompt.append`）。
-- **多轮原生会话复用**：支持 `ACP_SESSION_REUSE=memory`（热内存复用，默认，`180s` 空闲保活）、`resume`（磁盘 `session/resume` 跨进程恢复）与 `off`（无状态单轮）。
+- **可热切换的会话缓存与账号粘性（`/panel` 一键切换）**：
+  - 内置三套策略预设，无需重启即时生效（`GET/PUT /panel/session-settings`）：**`standard`**（原版轻量 `memory`、关闭粘性）、**`hybrid`**（默认：热内存优先，到期/低内存自动软降级到磁盘 `session/resume` + `prefer` 账号粘性）与 **`pinned`**（固定单会话不关闭：`idle_session_ttl=0`、`tool_wait_timeout=0`，配 `ACP_MAX_IDLE_SESSIONS` 与 Linux `/proc/meminfo` 低内存软降级兜底）。
+  - 支持图片滑窗不变的前缀哈希、助手尾空白归一、思考档位原地热切（`set_config_option`）、租户隔离会话键（`X-ACP-Session-Key` / OpenAI `prompt_cache_key` / Anthropic `metadata.user_id`）、零明文 `data/session_index.json` 跨重启持久化，以及客户端 `/compact` 压缩后自动淘汰旧膨胀会话。
 - **Virtual MCP 挂起工具闭环**：通过本地回环 `127.0.0.1` Virtual MCP Server 挂起并桥接外部声明的任意函数工具，支持多轮 `tool_call -> tool_result` 完整闭环。
 - **多账号池与韧性保护**：
   - 支持多 Google 账号轮询与最小负载调度、按账号独立配置 HTTP/SOCKS5 出站代理（强制回环 `NO_PROXY`）、空闲进程休眠。
@@ -101,7 +103,7 @@ docker compose up -d --build agw-acp-1
 ```bash
 docker pull ghcr.io/smxw1/antigravity-acp-gateway:latest
 # 或锁定具体版本：
-docker pull ghcr.io/smxw1/antigravity-acp-gateway:v0.2.0
+docker pull ghcr.io/smxw1/antigravity-acp-gateway:v0.3.0
 ```
 
 ### 升级官方 `agy` CLI
@@ -199,8 +201,17 @@ curl -s "http://127.0.0.1:8765/v1beta/models/gemini-4-carbon-low:generateContent
 | --- | --- | --- |
 | `ACP_API_KEY` | *(必填)* | API 主密钥（支持 `Authorization: Bearer`、`x-api-key`、`x-goog-api-key`） |
 | `ACP_PANEL_PASSWORD` | 同 `ACP_API_KEY` | Web 控制面板独立登录密码 |
-| `ACP_SESSION_REUSE` | `memory` | 多轮会话复用模式：`memory` / `resume` / `off` |
-| `ACP_IDLE_SESSION_TTL` | `180` | `memory` 模式下空闲会话保活秒数 |
+| `ACP_SESSION_PROFILE` | `hybrid` | 可热切换预设：`standard` / `hybrid` / `pinned` |
+| `ACP_SESSION_REUSE` | `hybrid` | 多轮会话复用：`hybrid`（内存 &rarr; 磁盘 `resume`）/ `memory` / `resume` / `off` |
+| `ACP_IDLE_SESSION_TTL` | `180` | 热内存 `IDLE` 保活秒数（**`0` = 不主动超时关闭**） |
+| `ACP_RESUME_SESSION_TTL` | `86400` | 磁盘 `session/resume` 恢复索引有效期（秒） |
+| `ACP_TOOL_WAIT_TIMEOUT` | `300` | 挂起工具等待超时秒数（`0` = 关闭超时强杀） |
+| `ACP_ACCOUNT_STICKY_MODE` | `prefer` | 多轮账号粘性：`prefer` / `strict` / `off` |
+| `ACP_MAX_IDLE_SESSIONS` | `0` | 最大常驻 `IDLE` 会话数（`0` = 跟随 `ACP_MAX_SESSIONS`） |
+| `ACP_MIN_AVAILABLE_MEMORY_MIB` | `512` | Linux 可用内存软降级水位（MiB，`0` = 关闭） |
+| `ACP_ALLOW_THOUGHT_INPLACE_SWITCH` | `true` | 中途切 `thought_level` 时原地 `set_config_option`，不重建会话 |
+| `ACP_PERSIST_SESSION_INDEX` | `true` | 零明文持久化哈希/粘性索引到 `data/session_index.json` |
+| `ACP_RETIRE_ON_COMPACTION` | `true` | 客户端 `/compact` 导致历史骤缩时自动淘汰旧膨胀会话 |
 | `ACP_DEFAULT_MODEL` | `gemini-4-carbon` | 默认上游模型 |
 | `ACP_DEFAULT_THOUGHT_LEVEL` | `low` | 默认思考档位（`low` / `medium` / `high` / `xhigh`） |
 | `ACP_ONESHOT_TOOL_NAMES` | *(空)* | 可选：返回 `tool_calls` 后立即释放的一次性工具名列表（逗号分隔） |
@@ -210,6 +221,14 @@ curl -s "http://127.0.0.1:8765/v1beta/models/gemini-4-carbon-low:generateContent
 | `ACP_CLIENT_IDENTITY_MODE` | `rewrite` | 客户端身份改写：`rewrite` / `off`（面板可热切换） |
 | `ACP_SANITIZE_TOOLS_DESCRIPTION` | `true` | 是否清洗工具及 JSON Schema 描述（面板可热切换） |
 | `ACP_TRUSTED_PROXY_IPS` | *(空)* | 反向代理可信 IP/CIDR 列表，留空不信任 `X-Forwarded-For` |
+
+---
+
+### 客户端压缩（`/compact`）与 Token 计费说明
+
+上游 `agy acp` 会话 transcript 是只追加（append-only）的，网关**绝不会**在前缀失配时把压缩后的摘要硬追加到旧 `session_id`（否则会上游实扣 `旧历史 + 新摘要`）。通过严格前缀校验检测到压缩骤缩后，在 `ACP_RETIRE_ON_COMPACTION=true` 下会自动关闭过时的膨胀 `IDLE` 会话，并在**同一粘性账号**上新建干净会话：压缩当轮仅按压缩后的摘要冷输入计费，下一轮起继续基于新摘要增量命中缓存。若未在客户端压缩而 `agy` 自身触发内部 checkpoint，计费仍以 `agy` 返回的真实上游用量为准。
+
+> 说明：本地常驻不关会话可彻底避免 `trajectory_id` 变更、全量历史重传与 `session/new` 冷启动延迟，但 Google 服务端隐式 KV 缓存仍受上游回收窗口制约；网关不会伪造静默心跳 prompt 去强保缓存。
 
 ---
 

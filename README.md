@@ -33,14 +33,16 @@ Production-ready **OpenAI / Anthropic / Gemini** unified API gateway driven dire
 ## Key Features
 
 - **Native 3-Protocol Compatibility**:
-  - **OpenAI**: `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` (SSE streaming, `reasoning_content`, tool calls, multimodal images, accurate `usage`).
+  - **OpenAI**: `POST /v1/chat/completions`, `GET /v1/models` (SSE streaming, `reasoning_content`, tool calls, multimodal images, accurate `usage`).
   - **Anthropic**: `POST /v1/messages`, `GET /v1/models` (`thinking` blocks, SSE event framing, parallel `tool_use` / `tool_result`).
   - **Gemini**: `POST /v1beta/models/{model}:generateContent` & `:streamGenerateContent`, `GET /v1beta/models`.
 - **Clean-Room Official `agy acp` Isolation (Zero Binary Patch)**:
   - Runs the official SHA-512 verified `agy` binary unmodified (verified through `1.5.26`).
   - Isolates `HOME`, `XDG_*`, and `--gemini-dir` per account using a `minimal-gateway` custom agent (`tools: []` so built-in shell/file tools can never execute on the host).
   - Scrubs inherited `GEMINI_*` / `GOOGLE_*` / `GCLOUD_*` / `VERTEX_*` / `CLIPROXYAPI_*` and gateway secrets from worker environments, enforces `--disable-telemetry` and `--include-default-customizations=false`, and negotiates standard ACP `systemPrompt` capability with fallback to `_meta.antigravity.systemPrompt.append`.
-- **Cross-Turn Session Reuse**: Supports `ACP_SESSION_REUSE=memory` (warm in-RAM reuse, default, `180s` idle TTL), `resume` (`session/resume` across restarts), and `off` (stateless).
+- **Switchable Session Caching & Account Stickiness (Hot-Toggleable in `/panel`)**:
+  - Three built-in profiles switchable live with zero restart (`GET/PUT /panel/session-settings`): **`standard`** (original lightweight `memory` reuse, sticky `off`), **`hybrid`** (default: warm RAM reuse demoting seamlessly to disk `session/resume` + `prefer` account stickiness), and **`pinned`** (resident single-session mode with `idle_session_ttl=0` and `tool_wait_timeout=0`, bounded by `ACP_MAX_IDLE_SESSIONS` and Linux `/proc/meminfo` low-memory soft demotion).
+  - Image-window-invariant prefix hashing, trailing assistant whitespace normalization, in-place `thought_level` hot switching (`set_config_option`), tenant-scoped session keys (`X-ACP-Session-Key` / OpenAI `prompt_cache_key` / Anthropic `metadata.user_id`), zero-plaintext disk persistence (`data/session_index.json`), and automatic retirement of obsolete bloated sessions after client-side `/compact`.
 - **Suspended Virtual MCP Tool Loop**: Bridges arbitrary client-declared functions over loopback `127.0.0.1`, parking the ACP turn in `SUSPENDED_TOOL` until the client posts `tool_result`.
 - **Multi-Account Pool & Resilience**:
   - Round-robin and least-load routing, per-account HTTP/SOCKS5 outbound proxies (with forced loopback `NO_PROXY`), and idle process hibernation.
@@ -101,7 +103,7 @@ Tagged releases automatically publish `linux/amd64` and `linux/arm64` images to 
 ```bash
 docker pull ghcr.io/smxw1/antigravity-acp-gateway:latest
 # Or pin a specific release tag:
-docker pull ghcr.io/smxw1/antigravity-acp-gateway:v0.2.0
+docker pull ghcr.io/smxw1/antigravity-acp-gateway:v0.3.0
 ```
 
 ### Upgrading Official `agy` CLI
@@ -199,8 +201,17 @@ Full reference in [.env.example](./.env.example):
 | --- | --- | --- |
 | `ACP_API_KEY` | *(required)* | Master API key (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`) |
 | `ACP_PANEL_PASSWORD` | same as `ACP_API_KEY` | Dedicated password for `/panel` Web Console |
-| `ACP_SESSION_REUSE` | `memory` | Cross-turn session reuse: `memory` / `resume` / `off` |
-| `ACP_IDLE_SESSION_TTL` | `180` | Idle session keep-alive seconds in `memory` mode |
+| `ACP_SESSION_PROFILE` | `hybrid` | Hot-switchable preset: `standard` / `hybrid` / `pinned` |
+| `ACP_SESSION_REUSE` | `hybrid` | Cross-turn reuse: `hybrid` (RAM &rarr; disk `resume`) / `memory` / `resume` / `off` |
+| `ACP_IDLE_SESSION_TTL` | `180` | Idle RAM keep-alive seconds (`0` = never close `IDLE` sessions by timer) |
+| `ACP_RESUME_SESSION_TTL` | `86400` | Disk `session/resume` index TTL in seconds |
+| `ACP_TOOL_WAIT_TIMEOUT` | `300` | Suspended tool-wait timeout seconds (`0` = disable expiry timer) |
+| `ACP_ACCOUNT_STICKY_MODE` | `prefer` | Multi-turn account stickiness: `prefer` / `strict` / `off` |
+| `ACP_MAX_IDLE_SESSIONS` | `0` | Cap on resident `IDLE` sessions (`0` = share `ACP_MAX_SESSIONS`) |
+| `ACP_MIN_AVAILABLE_MEMORY_MIB` | `512` | Linux `MemAvailable` soft-demotion watermark in MiB (`0` = off) |
+| `ACP_ALLOW_THOUGHT_INPLACE_SWITCH` | `true` | Switch `thought_level` in place via `set_config_option` without cold rebuild |
+| `ACP_PERSIST_SESSION_INDEX` | `true` | Persist zero-plaintext hash/stickiness index to `data/session_index.json` |
+| `ACP_RETIRE_ON_COMPACTION` | `true` | Retire obsolete bloated session when client compaction shrinks history |
 | `ACP_DEFAULT_MODEL` | `gemini-4-carbon` | Default upstream model |
 | `ACP_DEFAULT_THOUGHT_LEVEL` | `low` | Default thinking tier (`low` / `medium` / `high` / `xhigh`) |
 | `ACP_ONESHOT_TOOL_NAMES` | *(empty)* | Optional comma-separated tools released immediately after `tool_calls` |
@@ -210,6 +221,14 @@ Full reference in [.env.example](./.env.example):
 | `ACP_CLIENT_IDENTITY_MODE` | `rewrite` | Client identity normalization: `rewrite` / `off` (hot-toggleable) |
 | `ACP_SANITIZE_TOOLS_DESCRIPTION` | `true` | Scrub tool & JSON Schema descriptions (hot-toggleable) |
 | `ACP_TRUSTED_PROXY_IPS` | *(empty)* | Trusted reverse-proxy IPs/CIDRs for `X-Forwarded-For` |
+
+---
+
+### Client Compaction & Token Accounting
+
+Because upstream `agy acp` transcripts are append-only, this gateway **never** appends a compacted summary onto an unmatching older `session_id` (which would charge `old_history + summary`). Instead, strict prefix verification detects the divergence, `ACP_RETIRE_ON_COMPACTION=true` retires the obsolete bloated `IDLE` session, and a clean session starts on the same sticky account — billed only on the compacted summary on that turn and cached incrementally from the next turn onward. When `agy` triggers its own internal checkpoint while client history stays contiguous, gateway billing reflects authoritative token counts returned by `agy`.
+
+> Note: Keeping an ACP session resident locally avoids trajectory UUID churn, full-history replay, and `session/new` cold-start latency, while Google's server-side implicit KV prompt cache remains governed by upstream retention windows. No synthetic keepalive prompts are ever sent.
 
 ---
 

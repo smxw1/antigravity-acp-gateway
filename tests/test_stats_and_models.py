@@ -334,7 +334,7 @@ def test_newapi_agw_model_routes_panel_stats_and_batch_ops(tmp_path: pathlib.Pat
 
                 # 5) Frontend index serves bumped v=acp14 with USD pricing, Gemini selector, prompt cleanup & token routing
                 html_r = await client.get("/")
-                assert html_r.status_code == 200 and "acp14-20261203" in html_r.text
+                assert html_r.status_code == 200 and "acp15-20261211" in html_r.text
                 assert "今日费用 (USD)" in html_r.text
                 assert "recalcStatsCostsBtn" in html_r.text
                 assert "snippetGemini" in html_r.text
