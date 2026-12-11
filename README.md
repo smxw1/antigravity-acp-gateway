@@ -166,6 +166,8 @@ env_key = "ACP_API_KEY"
 wire_api = "responses"
 ```
 
+> `POST /v1/responses` supports stateless full `input` lists (streaming SSE and non-streaming JSON), `instructions`, `tools` / `function_call_output`, `reasoning.effort`, `text.format`, and `prompt_cache_key` session reuse (`previous_response_id` and `conversation` return HTTP `400`).
+
 ### Direct HTTP Examples
 
 ```bash

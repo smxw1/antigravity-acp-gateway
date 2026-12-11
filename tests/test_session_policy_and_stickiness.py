@@ -320,7 +320,7 @@ def test_pinned_ttl_zero_hybrid_demote_low_mem_and_zero_plaintext_index(tmp_path
                     sid3 = ev.session_id
             assert sid3 == sid1
             assert sm.stats_snapshot()["cache"]["mem_hit"] == 1
-            assert sm.stats_snapshot()["cache"]["thought_inplace_switches"] == 1
+            assert sm.stats_snapshot()["cache"]["thought_inplace_switches"] == 2
             assert any(cid == "thought_level" and val == "low" for _, cid, val in set_calls)
         finally:
             await sm.stop()

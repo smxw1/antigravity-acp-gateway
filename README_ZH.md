@@ -166,6 +166,8 @@ env_key = "ACP_API_KEY"
 wire_api = "responses"
 ```
 
+> `POST /v1/responses` 原生支持无状态完整 `input` 列表（流式 SSE 与非流式 JSON）、`instructions`、`tools` / `function_call_output`、`reasoning.effort`、`text.format` 与 `prompt_cache_key` 会话复用（`previous_response_id` 与 `conversation` 会显式返回 HTTP `400`）。
+
 ### 直接 HTTP 调用示例
 
 ```bash

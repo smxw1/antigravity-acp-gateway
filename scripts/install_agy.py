@@ -8,6 +8,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.parse
@@ -50,6 +51,15 @@ def main() -> int:
     url = str(manifest.get("url") or "").strip()
     if not url.startswith("https://"):
         raise SystemExit(f"Refusing non-HTTPS agy download URL: {url!r}")
+
+    manifest_version = str(manifest.get("version") or "").strip()
+    expected_version = (os.environ.get("AGY_VERSION") or "").strip()
+    strict_version = (os.environ.get("AGY_STRICT_VERSION") or "").strip().lower() in ("1", "true", "yes", "on")
+    if expected_version and manifest_version != expected_version:
+        msg = f"AGY_VERSION mismatch: expected={expected_version} manifest={manifest_version or '<missing>'}"
+        if strict_version:
+            raise SystemExit(msg)
+        print(f"WARNING: {msg} (pass AGY_STRICT_VERSION=true or AGY_EXPECTED_SHA512 to fail closed)", file=sys.stderr)
 
     expected_sha512 = str(manifest.get("sha512") or "").strip().lower()
     if len(expected_sha512) != 128 or any(ch not in "0123456789abcdef" for ch in expected_sha512):

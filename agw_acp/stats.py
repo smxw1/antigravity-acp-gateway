@@ -774,25 +774,38 @@ class StatsCollector:
                 if self._state_seq == snap_seq:
                     self._dirty = False
 
-    async def _async_save_once(self) -> None:
+    async def _async_save_once(self, initial_delay: float = 0.0) -> None:
+        delay = max(0.0, float(initial_delay))
         try:
-            await asyncio.to_thread(self._persist_latest_sync, force=False)
+            while True:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await asyncio.to_thread(self._persist_latest_sync, force=False)
+                with self._lock:
+                    if not self._dirty:
+                        return
+                    elapsed = time.monotonic() - self._last_save
+                    delay = max(0.1, self._save_interval - elapsed)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             log.debug("Background stats save failed: %s", exc)
         finally:
-            self._bg_save_task = None
+            if self._bg_save_task is asyncio.current_task():
+                self._bg_save_task = None
 
     def flush(self) -> None:
         """Persist any unsaved stats atomically to disk."""
         self._persist_latest_sync(force=True)
 
     async def flush_async(self) -> None:
-        """Wait for any in-flight background save and persist any unsaved stats off the asyncio event loop."""
+        """Cancel any sleeping trailing flush timer and persist all unsaved stats off the asyncio event loop."""
         bg = self._bg_save_task
         if bg is not None and not bg.done():
+            bg.cancel()
             try:
                 await bg
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
         await asyncio.to_thread(self._persist_latest_sync, force=True)
 
@@ -907,18 +920,20 @@ class StatsCollector:
 
             self._state_seq += 1
             self._dirty = True
-            should_save = (time.monotonic() - self._last_save) >= self._save_interval
+            elapsed = time.monotonic() - self._last_save
+            should_save = elapsed >= self._save_interval
+            wait_s = 0.0 if should_save else max(0.05, self._save_interval - elapsed)
 
+        if self._save_interval > 0:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                if self._bg_save_task is None or self._bg_save_task.done():
+                    self._bg_save_task = loop.create_task(self._async_save_once(wait_s), name="acp-stats-save")
+                return
         if should_save:
-            if self._save_interval > 0:
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = None
-                if loop is not None:
-                    if self._bg_save_task is None or self._bg_save_task.done():
-                        self._bg_save_task = loop.create_task(self._async_save_once(), name="acp-stats-save")
-                    return
             self._persist_latest_sync(force=False)
 
     def snapshot(self, *, now: Optional[datetime] = None) -> Dict[str, Any]:

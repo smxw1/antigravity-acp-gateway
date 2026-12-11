@@ -288,6 +288,8 @@ class AccountManager:
         self._cooldown_until: Dict[str, float] = {}
         self._cooldown_set_at: Dict[str, float] = {}
         self._state_epochs: Dict[str, int] = {}
+        self._record_revs: Dict[str, int] = {}
+        self._active_login_flows: Dict[str, str] = {}
         self._unmanaged_quota: Optional[Dict[str, Any]] = None
         self._rr_cursor = 0
         self._registry_seq: int = 0
@@ -566,9 +568,11 @@ class AccountManager:
                 is_default = False
 
             rec = self._accounts.get(acct_id)
+            was_new = rec is None
+            prev_rec = replace(rec) if rec is not None else None
             now = time.time()
             if rec is None:
-                rec = AccountRecord(
+                cand_rec = AccountRecord(
                     account_id=acct_id,
                     label=clean_label or (DEFAULT_ACCOUNT_ID if is_default else acct_id),
                     proxy_url=clean_proxy or "",
@@ -577,22 +581,44 @@ class AccountManager:
                     is_default_slot=is_default,
                     created_at=now,
                 )
-                self._accounts[acct_id] = rec
+                proxy_changed_login = False
             else:
-                if clean_label:
-                    rec.label = clean_label
-                if clean_proxy is not None and clean_proxy != rec.proxy_url:
-                    rec.proxy_url = clean_proxy
-                    pools_to_close = self._collect_pools_to_close_locked(acct_id, rec)
-                if rec.status != "ready":
-                    rec.status = "pending_login"
-                rec.last_error = ""
+                new_label = clean_label if clean_label else rec.label
+                proxy_changed_login = clean_proxy is not None and clean_proxy != rec.proxy_url
+                new_proxy = clean_proxy if proxy_changed_login else rec.proxy_url
+                new_status = "pending_login" if rec.status != "ready" else rec.status
+                cand_rec = replace(rec, label=new_label, proxy_url=new_proxy, status=new_status, last_error="")
 
-            acct_cfg = self.build_account_config(rec)
+            acct_cfg = self.build_account_config(cand_rec)
+            # Prepare workspace/home BEFORE mutating `_accounts` or popping live pools so `OSError` leaves zero side effects.
             prepare_clean_environment(acct_cfg)
+            rec = cand_rec
+            self._accounts[acct_id] = rec
+            if proxy_changed_login:
+                pools_to_close = self._collect_pools_to_close_locked(acct_id, rec)
+            my_rev = self._bump_record_rev_locked(acct_id)
             self._mark_registry_dirty_locked()
 
-        await self._persist_registry_async(force=True, raise_on_error=True)
+        try:
+            await self._persist_registry_async(force=True, raise_on_error=True)
+        except OSError:
+            orphan_pools: List[AcpProcessPool] = []
+            async with self._lock:
+                restored_ids: Set[str] = set()
+                if self._record_revs.get(acct_id) == my_rev:
+                    if was_new:
+                        self._accounts.pop(acct_id, None)
+                    elif prev_rec is not None:
+                        self._accounts[acct_id] = prev_rec
+                        restored_ids.add(acct_id)
+                    self._bump_record_rev_locked(acct_id)
+                self._restore_pools_or_collect_orphans_locked(
+                    [(acct_id, p) for p in pools_to_close],
+                    orphan_pools,
+                    allowed_ids=restored_ids,
+                )
+            await self._close_pools_best_effort(orphan_pools)
+            raise
 
         if pools_to_close:
             if self._on_account_teardown is not None:
@@ -601,9 +627,24 @@ class AccountManager:
                 await p.close_all(retire=(p is not self._default_pool))
         return rec, acct_cfg
 
-    async def mark_login_succeeded(self, account_id: str, *, email: str = "") -> Optional[AccountRecord]:
+    def set_active_login_flow(self, account_id: str, flow_id: str) -> None:
+        """Record the newest active OAuth login flow ID so stale watcher completions are ignored."""
+        if account_id and flow_id:
+            self._active_login_flows[account_id] = flow_id
+
+    async def mark_login_succeeded(
+        self,
+        account_id: str,
+        *,
+        email: str = "",
+        expected_flow_id: Optional[str] = None,
+    ) -> Optional[AccountRecord]:
         pools_to_close: List[AcpProcessPool] = []
         async with self._lock:
+            if expected_flow_id is not None:
+                if self._active_login_flows.get(account_id) != expected_flow_id:
+                    return None
+            self._active_login_flows.pop(account_id, None)
             rec = self._accounts.get(account_id)
             if rec is None:
                 return None
@@ -631,6 +672,7 @@ class AccountManager:
             self._cooldown_until.pop(account_id, None)
             self._cooldown_set_at.pop(account_id, None)
             self._bump_state_epoch_locked(account_id)
+            self._bump_record_rev_locked(account_id)
             self._mark_registry_dirty_locked()
             pools_to_close = self._collect_pools_to_close_locked(account_id, rec)
 
@@ -641,28 +683,49 @@ class AccountManager:
             await p.close_all(retire=(p is not self._default_pool))
         return rec
 
-    async def mark_login_failed(self, account_id: str, error: str) -> None:
+    async def mark_login_failed(
+        self,
+        account_id: str,
+        error: str,
+        *,
+        expected_flow_id: Optional[str] = None,
+    ) -> None:
         changed = False
         async with self._lock:
+            if expected_flow_id is not None:
+                if self._active_login_flows.get(account_id) != expected_flow_id:
+                    return
+            self._active_login_flows.pop(account_id, None)
             rec = self._accounts.get(account_id)
             if rec is None:
                 return
             if rec.status == "pending_login":
                 rec.status = "unauthenticated"
             rec.last_error = redact_sensitive_text((error or "Login failed").strip())[:300]
+            self._bump_record_rev_locked(account_id)
             self._mark_registry_dirty_locked()
             changed = True
         if changed:
             await self._persist_registry_async(force=True, raise_on_error=False)
 
-    async def clear_pending_login(self, account_id: str) -> None:
+    async def clear_pending_login(
+        self,
+        account_id: str,
+        *,
+        expected_flow_id: Optional[str] = None,
+    ) -> None:
         """Reset a cancelled newly-created slot from pending_login back to unauthenticated."""
         changed = False
         async with self._lock:
+            if expected_flow_id is not None:
+                if self._active_login_flows.get(account_id) != expected_flow_id:
+                    return
+            self._active_login_flows.pop(account_id, None)
             rec = self._accounts.get(account_id)
             if rec is None or rec.status != "pending_login":
                 return
             rec.status = "unauthenticated"
+            self._bump_record_rev_locked(account_id)
             self._mark_registry_dirty_locked()
             changed = True
         if changed:
@@ -673,8 +736,57 @@ class AccountManager:
         self._state_epochs[account_id] = nxt
         return nxt
 
+    def _bump_record_rev_locked(self, account_id: str) -> int:
+        nxt = self._record_revs.get(account_id, 0) + 1
+        self._record_revs[account_id] = nxt
+        return nxt
+
     def get_account_state_epoch(self, account_id: str) -> int:
         return self._state_epochs.get(account_id, 0)
+
+    def get_account_identity(self, account_id: str) -> Optional[Tuple[float, float, str]]:
+        rec = self._accounts.get(account_id)
+        if rec is None:
+            return None
+        return (rec.created_at, rec.last_login_at, rec.email)
+
+    def _set_record_enabled_locked(self, acct_id: str, rec: AccountRecord, enabled: bool) -> None:
+        new_enabled = bool(enabled)
+        if rec.enabled != new_enabled or new_enabled:
+            self._bump_state_epoch_locked(acct_id)
+        rec.enabled = new_enabled
+        if rec.enabled and rec.status == "error" and (rec.last_login_at > 0 or rec.is_default_slot):
+            rec.status = "ready"
+            rec.last_error = ""
+            self._cooldown_until.pop(acct_id, None)
+            self._cooldown_set_at.pop(acct_id, None)
+
+    def _restore_pools_or_collect_orphans_locked(
+        self,
+        detached: Iterable[Tuple[str, AcpProcessPool]],
+        orphans: List[AcpProcessPool],
+        *,
+        allowed_ids: Set[str],
+    ) -> None:
+        seen = {id(p) for p in orphans}
+        for aid, pool in detached:
+            if pool is self._default_pool:
+                continue
+            if aid in allowed_ids and aid in self._accounts and aid not in self._pools:
+                self._pools[aid] = pool
+            elif id(pool) not in seen:
+                seen.add(id(pool))
+                orphans.append(pool)
+
+    async def _close_pools_best_effort(self, pools: Iterable[AcpProcessPool]) -> None:
+        plist = list(pools)
+        if not plist:
+            return
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(
+                *(p.close_all(retire=(p is not self._default_pool)) for p in plist),
+                return_exceptions=True,
+            )
 
     def ready_account_count(self, *, exclude_account_ids: Optional[Iterable[str]] = None) -> int:
         excluded = set(exclude_account_ids or ())
@@ -740,6 +852,7 @@ class AccountManager:
         active_counts: Optional[Mapping[str, int]] = None,
         busy_counts: Optional[Mapping[str, int]] = None,
         exclude_account_ids: Optional[Iterable[str]] = None,
+        allow_excluded_fallback: bool = True,
         sticky_hit_out: Optional[List[bool]] = None,
     ) -> Tuple[str, AcpProcessPool]:
         """Select a healthy, least-loaded account pool with optional multi-turn sticky affinity and cooldown avoidance."""
@@ -779,6 +892,8 @@ class AccountManager:
                         return DEFAULT_ACCOUNT_ID, self._default_pool
 
             if not self._accounts:
+                if not allow_excluded_fallback and DEFAULT_ACCOUNT_ID in excluded:
+                    raise AcpProcessError("No remaining eligible ready accounts available", code=503)
                 return DEFAULT_ACCOUNT_ID, self._default_pool
 
             ready_records = [rec for rec in self._accounts.values() if rec.enabled and rec.status == "ready"]
@@ -786,6 +901,8 @@ class AccountManager:
                 # Filter out explicitly excluded accounts (e.g. failed account during zero-output failover retry).
                 candidates = [rec for rec in ready_records if rec.account_id not in excluded]
                 if not candidates:
+                    if not allow_excluded_fallback:
+                        raise AcpProcessError("No remaining eligible ready accounts available", code=503)
                     candidates = ready_records
 
                 # Prefer accounts not currently in transient 429/error cooldown.
@@ -862,6 +979,7 @@ class AccountManager:
         protocol: str = "openai",
         model: str = "",
         started_at: Optional[float] = None,
+        cancelled: bool = False,
     ) -> None:
         acct_label = ""
         acct_email = ""
@@ -869,7 +987,7 @@ class AccountManager:
             rec = self._accounts.get(account_id)
             if rec is None:
                 self._unmanaged_usage["requests"] += 1
-                if not ok:
+                if not ok and not cancelled:
                     self._unmanaged_usage["errors"] += 1
                 if usage is not None:
                     self._unmanaged_usage["input_tokens"] += max(0, usage.input_tokens)
@@ -888,7 +1006,9 @@ class AccountManager:
                     rec.total_cached_write_tokens += max(0, usage.cached_write_tokens)
                     rec.total_output_tokens += max(0, usage.total_completion_tokens)
                     rec.total_thought_tokens += max(0, usage.thought_tokens)
-                if not ok:
+                if cancelled:
+                    pass
+                elif not ok:
                     rec.total_errors += 1
                     err_clean = (error or "").strip()
                     # Preserve an already-disabled account's ban error & skip cooldown churn from concurrent teardowns.
@@ -972,20 +1092,37 @@ class AccountManager:
             rec = self._accounts.get(acct_id)
             if rec is None:
                 raise KeyError(acct_id)
-            rec.enabled = bool(enabled)
-            if rec.enabled:
-                self._bump_state_epoch_locked(acct_id)
-                if rec.status == "error" and (rec.last_login_at > 0 or rec.is_default_slot):
-                    rec.status = "ready"
-                    rec.last_error = ""
-                    self._cooldown_until.pop(acct_id, None)
-                    self._cooldown_set_at.pop(acct_id, None)
+            prev_rec = replace(rec)
+            prev_cd = self._cooldown_until.get(acct_id)
+            prev_cd_at = self._cooldown_set_at.get(acct_id)
+            self._set_record_enabled_locked(acct_id, rec, bool(enabled))
+            my_rev = self._bump_record_rev_locked(acct_id)
             self._mark_registry_dirty_locked()
             if not rec.enabled:
                 pools_to_close = self._collect_pools_to_close_locked(acct_id, rec)
             result = rec.to_public_dict(pool=self._active_pool_locked(rec))
 
-        await self._persist_registry_async(force=True, raise_on_error=True)
+        try:
+            await self._persist_registry_async(force=True, raise_on_error=True)
+        except OSError:
+            orphan_pools: List[AcpProcessPool] = []
+            async with self._lock:
+                restored_ids: Set[str] = set()
+                if self._record_revs.get(acct_id) == my_rev:
+                    self._accounts[acct_id] = prev_rec
+                    if prev_cd is not None:
+                        self._cooldown_until[acct_id] = prev_cd
+                    if prev_cd_at is not None:
+                        self._cooldown_set_at[acct_id] = prev_cd_at
+                    self._bump_record_rev_locked(acct_id)
+                    restored_ids.add(acct_id)
+                self._restore_pools_or_collect_orphans_locked(
+                    [(acct_id, p) for p in pools_to_close],
+                    orphan_pools,
+                    allowed_ids=restored_ids,
+                )
+            await self._close_pools_best_effort(orphan_pools)
+            raise
 
         if not enabled:
             if self._on_account_teardown is not None:
@@ -1033,6 +1170,8 @@ class AccountManager:
                 rec.last_error = err_note
                 self._cooldown_until.pop(acct_id, None)
                 self._cooldown_set_at.pop(acct_id, None)
+                self._bump_state_epoch_locked(acct_id)
+                self._bump_record_rev_locked(acct_id)
                 self._mark_registry_dirty_locked()
 
         if changed:
@@ -1066,16 +1205,34 @@ class AccountManager:
             rec = self._accounts.get(acct_id)
             if rec is None:
                 raise KeyError(acct_id)
+            prev_rec = replace(rec)
             if label is not None:
                 rec.label = label.strip()[:80] or rec.account_id
             if clean_proxy is not None and clean_proxy != rec.proxy_url:
                 rec.proxy_url = clean_proxy
                 proxy_changed = True
                 pools_to_close = self._collect_pools_to_close_locked(acct_id, rec)
+            my_rev = self._bump_record_rev_locked(acct_id)
             self._mark_registry_dirty_locked()
             result = rec.to_public_dict(pool=self._active_pool_locked(rec))
 
-        await self._persist_registry_async(force=True, raise_on_error=True)
+        try:
+            await self._persist_registry_async(force=True, raise_on_error=True)
+        except OSError:
+            orphan_pools: List[AcpProcessPool] = []
+            async with self._lock:
+                restored_ids: Set[str] = set()
+                if self._record_revs.get(acct_id) == my_rev:
+                    self._accounts[acct_id] = prev_rec
+                    self._bump_record_rev_locked(acct_id)
+                    restored_ids.add(acct_id)
+                self._restore_pools_or_collect_orphans_locked(
+                    [(acct_id, p) for p in pools_to_close],
+                    orphan_pools,
+                    allowed_ids=restored_ids,
+                )
+            await self._close_pools_best_effort(orphan_pools)
+            raise
 
         if proxy_changed:
             if self._on_account_teardown is not None:
@@ -1126,6 +1283,20 @@ class AccountManager:
         if target_dir is not None and target_dir.exists():
             await asyncio.to_thread(shutil.rmtree, target_dir, ignore_errors=True)
 
+    def _detach_account_dir_safe_locked(self, acct_id: str) -> Tuple[Optional[pathlib.Path], bool]:
+        """Unlink a slot-level symlink directly (never deleting sibling target dirs), else detach real slot dir."""
+        raw_dir = self._accounts_root / acct_id
+        if raw_dir.is_symlink():
+            try:
+                raw_dir.unlink()
+            except OSError:
+                pass
+            return None, True
+        candidate = self._account_dir(acct_id)
+        if candidate.is_relative_to(self._accounts_root) and candidate != self._accounts_root:
+            return self._try_detach_account_dir_locked(acct_id, candidate)
+        return None, True
+
     async def delete_account(self, account_id: str) -> Dict[str, Any]:
         acct_id = validate_account_id(account_id)
         pools_to_close: List[AcpProcessPool] = []
@@ -1137,18 +1308,44 @@ class AccountManager:
             rec = self._accounts.pop(acct_id, None)
             if rec is None:
                 raise KeyError(acct_id)
-            self._quota_locks.pop(acct_id, None)
-            self._cooldown_until.pop(acct_id, None)
-            self._cooldown_set_at.pop(acct_id, None)
+            prev_qlock = self._quota_locks.pop(acct_id, None)
+            prev_cd = self._cooldown_until.pop(acct_id, None)
+            prev_cd_at = self._cooldown_set_at.pop(acct_id, None)
+            self._active_login_flows.pop(acct_id, None)
+            self._bump_state_epoch_locked(acct_id)
+            my_rev = self._bump_record_rev_locked(acct_id)
             is_default = rec.is_default_slot or acct_id == DEFAULT_ACCOUNT_ID
             pools_to_close = self._collect_pools_to_close_locked(acct_id, rec)
-            if not is_default:
-                candidate = self._account_dir(acct_id)
-                if candidate.is_relative_to(self._accounts_root) and candidate != self._accounts_root:
-                    dir_to_delete, dir_detached = self._try_detach_account_dir_locked(acct_id, candidate)
             self._mark_registry_dirty_locked()
 
-        await self._persist_registry_async(force=True, raise_on_error=True)
+        try:
+            await self._persist_registry_async(force=True, raise_on_error=True)
+        except OSError:
+            orphan_pools: List[AcpProcessPool] = []
+            async with self._lock:
+                restored_ids: Set[str] = set()
+                if self._record_revs.get(acct_id) == my_rev and acct_id not in self._accounts:
+                    self._accounts[acct_id] = rec
+                    if prev_qlock is not None:
+                        self._quota_locks[acct_id] = prev_qlock
+                    if prev_cd is not None:
+                        self._cooldown_until[acct_id] = prev_cd
+                    if prev_cd_at is not None:
+                        self._cooldown_set_at[acct_id] = prev_cd_at
+                    self._bump_record_rev_locked(acct_id)
+                    restored_ids.add(acct_id)
+                self._restore_pools_or_collect_orphans_locked(
+                    [(acct_id, p) for p in pools_to_close],
+                    orphan_pools,
+                    allowed_ids=restored_ids,
+                )
+            await self._close_pools_best_effort(orphan_pools)
+            raise
+
+        if not is_default:
+            async with self._lock:
+                if acct_id not in self._accounts:
+                    dir_to_delete, dir_detached = self._detach_account_dir_safe_locked(acct_id)
 
         if self._on_account_teardown is not None:
             await self._on_account_teardown(acct_id)
@@ -1192,6 +1389,7 @@ class AccountManager:
         proc = None
         sid = ""
         auto_ban_reason = ""
+        auto_ban_handled = False
         try:
             proc = await pool.get_chat_process()
             res = await proc.new_session(mcp_servers=[])
@@ -1212,6 +1410,7 @@ class AccountManager:
                     rec_obj is not None
                     and orig_identity is not None
                     and (rec_obj.created_at, rec_obj.last_login_at, rec_obj.email) == orig_identity
+                    and self._state_epochs.get(acct_id, 0) == orig_epoch
                 ):
                     rec_obj.status = "ready"
                     rec_obj.last_error = ""
@@ -1225,6 +1424,7 @@ class AccountManager:
                         )
                         if backfill:
                             rec_obj.email = backfill
+                    self._bump_record_rev_locked(acct_id)
                     self._mark_registry_dirty_locked()
                     should_persist = True
             if should_persist:
@@ -1242,12 +1442,21 @@ class AccountManager:
             err_msg = redact_sensitive_text(str(exc))[:300]
             if is_account_disabled_error_text(str(exc)):
                 auto_ban_reason = str(exc).strip()
+                with anyio.CancelScope(shield=True):
+                    disabled = await self.disable_account_for_upstream_ban(
+                        acct_id,
+                        reason=auto_ban_reason,
+                        expected_identity=orig_identity,
+                        expected_epoch=orig_epoch,
+                    )
+                    auto_ban_handled = True
+                prefix = "账号已被官方停用（已自动禁用）" if disabled else "账号已被官方停用"
                 return {
                     "success": False,
-                    "account_disabled": True,
+                    "account_disabled": bool(disabled),
                     "account_id": acct_id,
                     "latency_ms": int((time.monotonic() - t0) * 1000),
-                    "error": f"账号已被官方停用（已自动禁用）: {err_msg[:240]}",
+                    "error": f"{prefix}: {err_msg[:240]}",
                 }
             should_persist = False
             async with self._lock:
@@ -1256,8 +1465,10 @@ class AccountManager:
                     rec_obj is not None
                     and orig_identity is not None
                     and (rec_obj.created_at, rec_obj.last_login_at, rec_obj.email) == orig_identity
+                    and self._state_epochs.get(acct_id, 0) == orig_epoch
                 ):
                     rec_obj.last_error = err_msg
+                    self._bump_record_rev_locked(acct_id)
                     self._mark_registry_dirty_locked()
                     should_persist = True
             if should_persist:
@@ -1274,7 +1485,7 @@ class AccountManager:
                     await proc.close_session(sid)
                 if ephemeral_pool is not None:
                     await ephemeral_pool.close_all(retire=True)
-                if auto_ban_reason:
+                if auto_ban_reason and not auto_ban_handled:
                     await self.disable_account_for_upstream_ban(
                         acct_id,
                         reason=auto_ban_reason,
@@ -1340,6 +1551,7 @@ class AccountManager:
         update_deque = None
         prompt_completed = False
         auto_ban_reason = ""
+        auto_ban_handled = False
         try:
             proc = await pool.get_chat_process()
             res = await proc.new_session(mcp_servers=[])
@@ -1447,9 +1659,18 @@ class AccountManager:
             has_real_usage = (usage.total_prompt_tokens > 0) or (usage.total_completion_tokens > 0)
             if (not has_real_usage) and is_account_disabled_error_text(reply_text):
                 auto_ban_reason = reply_text.strip()
+                with anyio.CancelScope(shield=True):
+                    disabled = await self.disable_account_for_upstream_ban(
+                        acct_id,
+                        reason=auto_ban_reason,
+                        expected_identity=orig_identity,
+                        expected_epoch=orig_epoch,
+                    )
+                    auto_ban_handled = True
+                prefix = "账号已被官方停用（已自动禁用）" if disabled else "账号已被官方停用"
                 return {
                     "success": False,
-                    "account_disabled": True,
+                    "account_disabled": bool(disabled),
                     "account_id": acct_id,
                     "email": acct_email,
                     "model": spec.requested_model,
@@ -1462,7 +1683,7 @@ class AccountManager:
                     "tier_name": tier_name,
                     "tier_id": tier_id,
                     "usage": usage.to_openai_dict(),
-                    "error": f"账号已被官方停用（已自动禁用）: {redact_sensitive_text(auto_ban_reason)[:240]}",
+                    "error": f"{prefix}: {redact_sensitive_text(auto_ban_reason)[:240]}",
                 }
 
             should_persist = False
@@ -1472,6 +1693,7 @@ class AccountManager:
                     rec_obj is not None
                     and orig_identity is not None
                     and (rec_obj.created_at, rec_obj.last_login_at, rec_obj.email) == orig_identity
+                    and self._state_epochs.get(acct_id, 0) == orig_epoch
                 ):
                     rec_obj.status = "ready"
                     rec_obj.last_error = ""
@@ -1487,6 +1709,7 @@ class AccountManager:
                         if backfill:
                             rec_obj.email = backfill
                     acct_email = rec_obj.email
+                    self._bump_record_rev_locked(acct_id)
                     self._mark_registry_dirty_locked()
                     should_persist = True
             if should_persist:
@@ -1526,9 +1749,18 @@ class AccountManager:
             if is_account_disabled_error_text(str(exc)) or drained_ban_text:
                 auto_ban_reason = drained_ban_text or str(exc).strip()
                 redacted_ban = redact_sensitive_text(auto_ban_reason)[:240]
+                with anyio.CancelScope(shield=True):
+                    disabled = await self.disable_account_for_upstream_ban(
+                        acct_id,
+                        reason=auto_ban_reason,
+                        expected_identity=orig_identity,
+                        expected_epoch=orig_epoch,
+                    )
+                    auto_ban_handled = True
+                prefix = "账号已被官方停用（已自动禁用）" if disabled else "账号已被官方停用"
                 return {
                     "success": False,
-                    "account_disabled": True,
+                    "account_disabled": bool(disabled),
                     "account_id": acct_id,
                     "email": acct_email,
                     "model": spec.requested_model,
@@ -1541,7 +1773,7 @@ class AccountManager:
                     "tier_name": "",
                     "tier_id": "",
                     "usage": UsageStats().to_openai_dict(),
-                    "error": f"账号已被官方停用（已自动禁用）: {redacted_ban}",
+                    "error": f"{prefix}: {redacted_ban}",
                 }
             should_persist = False
             async with self._lock:
@@ -1550,8 +1782,10 @@ class AccountManager:
                     rec_obj is not None
                     and orig_identity is not None
                     and (rec_obj.created_at, rec_obj.last_login_at, rec_obj.email) == orig_identity
+                    and self._state_epochs.get(acct_id, 0) == orig_epoch
                 ):
                     rec_obj.last_error = err_msg
+                    self._bump_record_rev_locked(acct_id)
                     self._mark_registry_dirty_locked()
                     should_persist = True
             if should_persist:
@@ -1580,7 +1814,7 @@ class AccountManager:
                     await proc.close_session(sid)
                 if ephemeral_pool is not None:
                     await ephemeral_pool.close_all(retire=True)
-                if auto_ban_reason:
+                if auto_ban_reason and not auto_ban_handled:
                     await self.disable_account_for_upstream_ban(
                         acct_id,
                         reason=auto_ban_reason,
@@ -1899,6 +2133,9 @@ class AccountManager:
         seen_pools: set[int] = set()
         eff_enabled = bool(enabled)
 
+        rollback_items: List[Tuple[str, int, AccountRecord, Optional[float], Optional[float]]] = []
+        detached_pairs: List[Tuple[str, AcpProcessPool]] = []
+
         async with self._lock:
             for aid in deduped:
                 try:
@@ -1910,12 +2147,18 @@ class AccountManager:
                 if rec is None:
                     results.append({"account_id": aid, "success": False, "error": repr(acct_id)})
                     continue
-                rec.enabled = eff_enabled
+                prev_snapshot = replace(rec)
+                prev_cd = self._cooldown_until.get(acct_id)
+                prev_cd_at = self._cooldown_set_at.get(acct_id)
+                self._set_record_enabled_locked(acct_id, rec, eff_enabled)
+                my_rev = self._bump_record_rev_locked(acct_id)
+                rollback_items.append((acct_id, my_rev, prev_snapshot, prev_cd, prev_cd_at))
                 succeeded += 1
                 results.append({"account_id": rec.account_id, "success": True, "enabled": rec.enabled})
                 if not rec.enabled:
                     teardown_ids.append(acct_id)
                     for p in self._collect_pools_to_close_locked(acct_id, rec):
+                        detached_pairs.append((acct_id, p))
                         if id(p) not in seen_pools:
                             seen_pools.add(id(p))
                             pools_to_close.append(p)
@@ -1923,7 +2166,28 @@ class AccountManager:
                 self._mark_registry_dirty_locked()
 
         if succeeded > 0:
-            await self._persist_registry_async(force=True, raise_on_error=True)
+            try:
+                await self._persist_registry_async(force=True, raise_on_error=True)
+            except OSError:
+                orphan_pools: List[AcpProcessPool] = []
+                async with self._lock:
+                    restored_ids: Set[str] = set()
+                    for aid, item_rev, prev_rec, prev_cd, prev_cd_at in rollback_items:
+                        if self._record_revs.get(aid) == item_rev:
+                            self._accounts[aid] = prev_rec
+                            if prev_cd is not None:
+                                self._cooldown_until[aid] = prev_cd
+                            if prev_cd_at is not None:
+                                self._cooldown_set_at[aid] = prev_cd_at
+                            self._bump_record_rev_locked(aid)
+                            restored_ids.add(aid)
+                    self._restore_pools_or_collect_orphans_locked(
+                        detached_pairs,
+                        orphan_pools,
+                        allowed_ids=restored_ids,
+                    )
+                await self._close_pools_best_effort(orphan_pools)
+                raise
 
         if teardown_ids and self._on_account_teardown is not None:
             await asyncio.gather(
@@ -1956,6 +2220,10 @@ class AccountManager:
         seen_pools: set[int] = set()
         dirs_to_cleanup: List[Tuple[str, Optional[pathlib.Path], bool]] = []
 
+        rollback_deleted: List[Tuple[str, int, AccountRecord, Optional[asyncio.Lock], Optional[float], Optional[float]]] = []
+        detached_pairs: List[Tuple[str, AcpProcessPool]] = []
+        non_default_ids: List[str] = []
+
         async with self._lock:
             for aid in deduped:
                 try:
@@ -1967,27 +2235,59 @@ class AccountManager:
                 if rec is None:
                     results.append({"account_id": aid, "success": False, "error": repr(acct_id)})
                     continue
-                self._quota_locks.pop(acct_id, None)
-                self._cooldown_until.pop(acct_id, None)
-                self._cooldown_set_at.pop(acct_id, None)
+                prev_qlock = self._quota_locks.pop(acct_id, None)
+                prev_cd = self._cooldown_until.pop(acct_id, None)
+                prev_cd_at = self._cooldown_set_at.pop(acct_id, None)
+                self._active_login_flows.pop(acct_id, None)
+                self._bump_state_epoch_locked(acct_id)
+                my_rev = self._bump_record_rev_locked(acct_id)
+                rollback_deleted.append((acct_id, my_rev, rec, prev_qlock, prev_cd, prev_cd_at))
                 is_default = rec.is_default_slot or acct_id == DEFAULT_ACCOUNT_ID
                 teardown_ids.append(acct_id)
                 for p in self._collect_pools_to_close_locked(acct_id, rec):
+                    detached_pairs.append((acct_id, p))
                     if id(p) not in seen_pools:
                         seen_pools.add(id(p))
                         pools_to_close.append(p)
                 if not is_default:
-                    candidate = self._account_dir(acct_id)
-                    if candidate.is_relative_to(self._accounts_root) and candidate != self._accounts_root:
-                        d_path, detached = self._try_detach_account_dir_locked(acct_id, candidate)
-                        dirs_to_cleanup.append((acct_id, d_path, detached))
+                    non_default_ids.append(acct_id)
                 succeeded += 1
                 results.append({"account_id": acct_id, "success": True})
             if succeeded > 0:
                 self._mark_registry_dirty_locked()
 
         if succeeded > 0:
-            await self._persist_registry_async(force=True, raise_on_error=True)
+            try:
+                await self._persist_registry_async(force=True, raise_on_error=True)
+            except OSError:
+                orphan_pools: List[AcpProcessPool] = []
+                async with self._lock:
+                    restored_ids: Set[str] = set()
+                    for aid, item_rev, rec, prev_qlock, prev_cd, prev_cd_at in rollback_deleted:
+                        if self._record_revs.get(aid) == item_rev and aid not in self._accounts:
+                            self._accounts[aid] = rec
+                            if prev_qlock is not None:
+                                self._quota_locks[aid] = prev_qlock
+                            if prev_cd is not None:
+                                self._cooldown_until[aid] = prev_cd
+                            if prev_cd_at is not None:
+                                self._cooldown_set_at[aid] = prev_cd_at
+                            self._bump_record_rev_locked(aid)
+                            restored_ids.add(aid)
+                    self._restore_pools_or_collect_orphans_locked(
+                        detached_pairs,
+                        orphan_pools,
+                        allowed_ids=restored_ids,
+                    )
+                await self._close_pools_best_effort(orphan_pools)
+                raise
+
+        if non_default_ids:
+            async with self._lock:
+                for acct_id in non_default_ids:
+                    if acct_id not in self._accounts:
+                        d_path, detached = self._detach_account_dir_safe_locked(acct_id)
+                        dirs_to_cleanup.append((acct_id, d_path, detached))
 
         if teardown_ids and self._on_account_teardown is not None:
             await asyncio.gather(
@@ -2064,7 +2364,14 @@ class AccountManager:
                     if "gpt" in low_name or "openai" in low_name:
                         covered_families.add("gpt")
                     if "gemini" in low_name:
-                        covered_families.update({"gemini", "gemini-pro", "gemini-flash", "gemini_pro", "gemini_flash"})
+                        has_pro = "pro" in low_name
+                        has_flash = "flash" in low_name
+                        if has_pro:
+                            covered_families.update({"gemini-pro", "gemini_pro"})
+                        if has_flash:
+                            covered_families.update({"gemini-flash", "gemini_flash"})
+                        if not has_pro and not has_flash:
+                            covered_families.update({"gemini", "gemini-pro", "gemini-flash", "gemini_pro", "gemini_flash"})
 
             raw_mgs = snap.get("model_groups")
             if isinstance(raw_mgs, list):

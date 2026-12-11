@@ -36,6 +36,7 @@ from .translators import (
     AnthropicSSEEncoder,
     CanonicalRequest,
     GeminiSSEEncoder,
+    OpenAIResponsesSSEEncoder,
     OpenAISSEEncoder,
     ToolCallRecord,
     UsageStats,
@@ -44,6 +45,7 @@ from .translators import (
     build_anthropic_message_response,
     build_gemini_response,
     build_openai_completion_response,
+    build_openai_response_object,
     estimate_tokens_from_text,
     format_gemini_models_list,
     format_gemini_single_model,
@@ -53,8 +55,9 @@ from .translators import (
     map_acp_stop_reason_openai,
     parse_anthropic_request,
     parse_gemini_request,
-    sanitize_client_session_key,
     parse_openai_request,
+    parse_openai_responses_request,
+    sanitize_client_session_key,
 )
 from .virtual_mcp import VirtualMCPServer
 from .workspace import prepare_clean_environment
@@ -449,7 +452,7 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
             log.info(
                 "Gateway starting (v%s, session_reuse=%s, max_sessions=%d, mem_available=%d MiB, recommended_max_sessions<=%d)",
                 __version__,
-                cfg.session_reuse,
+                session_policy.get().session_reuse,
                 cfg.max_sessions,
                 avail_mb,
                 rec_cap,
@@ -628,13 +631,18 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
         client_host = (request.client.host if request.client is not None else "").strip().lower()
         is_client_loopback = client_host in _LOOPBACK_HOSTS
         hz_err, _, hz_is_master = _authenticate_api_request(request, "openai")
-        is_authenticated = bool(cfg.api_key) and hz_err is None and hz_is_master
-        if not is_loopback and not is_authenticated and (bool(cfg.api_key) or not is_client_loopback):
+        has_auth_gate = (
+            bool(cfg.api_key)
+            or bool(cfg.effective_panel_password)
+            or bool(api_tokens.list_public())
+        )
+        is_authenticated = has_auth_gate and hz_err is None and hz_is_master
+        if not is_loopback and not is_authenticated and (has_auth_gate or not is_client_loopback):
             return JSONResponse({"status": "ok"})
         payload: Dict[str, Any] = {
             "status": "ok",
             "version": __version__,
-            "session_reuse": cfg.session_reuse,
+            "session_reuse": session_policy.get().session_reuse,
             "daemons": pool.status_snapshot(),
             "accounts": account_manager.status_snapshot(),
             "sessions": sessions.stats_snapshot(),
@@ -778,6 +786,74 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
             )
 
         return await _collect_openai_response(sessions, canon, completion_id)
+
+    @app.post("/v1/responses")
+    @app.post("/responses")
+    @app.post("/v1/v1/responses")
+    @app.post("/antigravity/v1/responses")
+    @app.post("/antigravity/responses")
+    async def openai_responses(request: Request):
+        auth_err, token_entry, _ = _authenticate_api_request(request, "openai")
+        if auth_err is not None:
+            return auth_err
+
+        body, body_err = await _read_bounded_json(request, cfg.max_request_body_bytes, protocol="openai")
+        if body_err is not None or body is None:
+            return body_err
+
+        try:
+            canon = await asyncio.to_thread(
+                parse_openai_responses_request,
+                body,
+                default_model=cfg.default_model,
+                default_thought_level=cfg.default_thought_level,
+                max_image_bytes=cfg.max_image_bytes,
+                max_total_image_bytes=cfg.max_total_image_bytes,
+                max_images=cfg.max_images_per_request,
+                history_keep_images=cfg.history_keep_images,
+                max_schema_nodes=cfg.max_schema_nodes,
+                max_tools=cfg.max_tools_per_request,
+            )
+        except ValueError as exc:
+            _log_invalid_request(request, body, exc)
+            return _openai_error(400, str(exc), "invalid_request_error")
+        canon = _apply_token_policy(
+            canon,
+            token_entry,
+            client_session_key=_extract_client_session_key(request, body, "openai"),
+        )
+
+        response_id = f"resp_{uuid.uuid4().hex[:24]}"
+        if canon.stream:
+            prefetched, pre_err = await _prefetch_first_stream_event(
+                request,
+                sessions,
+                canon,
+                protocol="openai",
+                pre_header_timeout=cfg.stream_pre_header_timeout,
+                keepalive_interval=cfg.sse_keepalive_interval,
+            )
+            if pre_err is not None:
+                return pre_err
+            return _ClosingStreamingResponse(
+                _stream_openai_responses_api(
+                    request,
+                    sessions,
+                    canon,
+                    response_id,
+                    keepalive_interval=cfg.sse_keepalive_interval,
+                    prefetched=prefetched,
+                ),
+                prefetched=prefetched,
+                sessions=sessions,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        return await _collect_openai_responses_api(sessions, canon, response_id)
 
     @app.post("/v1/messages")
     @app.post("/messages")
@@ -1046,6 +1122,8 @@ async def _collect_openai_response(
     usage = UsageStats()
     stop_reason = "end_turn"
     last_session_id = ""
+    pending_tool_sid: Optional[str] = None
+    returning_response = False
 
     gen = sessions.stream_turn(canon)
     try:
@@ -1057,6 +1135,8 @@ async def _collect_openai_response(
             elif ev.kind == "text":
                 texts.append(ev.text)
             elif ev.kind == "tool_calls":
+                if ev.session_id:
+                    pending_tool_sid = ev.session_id
                 tool_calls.extend(ev.tool_calls)
                 stop_reason = ev.stop_reason
                 if ev.usage is not None:
@@ -1103,9 +1183,13 @@ async def _collect_openai_response(
         else:
             log.exception("Unexpected error in /v1/chat/completions: %s", exc)
             return _openai_error(500, "Internal gateway error", "server_error")
+    else:
+        returning_response = True
     finally:
         with anyio.CancelScope(shield=True):
             await gen.aclose()
+            if not returning_response and pending_tool_sid:
+                await sessions.cancel_session_by_id(pending_tool_sid)
 
     return JSONResponse(
         build_openai_completion_response(
@@ -1118,6 +1202,234 @@ async def _collect_openai_response(
             stop_reason=stop_reason,
         )
     )
+
+
+async def _collect_openai_responses_api(
+    sessions: SessionManager,
+    canon: CanonicalRequest,
+    response_id: str,
+) -> JSONResponse:
+    thoughts: List[str] = []
+    texts: List[str] = []
+    tool_calls: List[ToolCallRecord] = []
+    usage = UsageStats()
+    stop_reason = "end_turn"
+    last_session_id = ""
+    pending_tool_sid: Optional[str] = None
+    returning_response = False
+
+    gen = sessions.stream_turn(canon)
+    try:
+        async for ev in gen:
+            if ev.session_id:
+                last_session_id = ev.session_id
+            if ev.kind == "thought":
+                thoughts.append(ev.text)
+            elif ev.kind == "text":
+                texts.append(ev.text)
+            elif ev.kind == "tool_calls":
+                if ev.session_id:
+                    pending_tool_sid = ev.session_id
+                tool_calls.extend(ev.tool_calls)
+                stop_reason = ev.stop_reason
+                if ev.usage is not None:
+                    usage = ev.usage
+                break
+            elif ev.kind == "done":
+                stop_reason = ev.stop_reason
+                if ev.usage is not None:
+                    usage = ev.usage
+                break
+    except AcpProcessError as exc:
+        if texts or tool_calls:
+            log.warning(
+                "ACP error in /v1/responses after partial output (chars=%d); preserving response: %s",
+                sum(len(t) for t in texts),
+                exc,
+            )
+            stop_reason = "length"
+            usage = await sessions.get_partial_usage(
+                last_session_id,
+                canon,
+                emitted_text="".join(texts),
+                emitted_thought="".join(thoughts),
+                emitted_tool_calls=tool_calls,
+            )
+            returning_response = True
+        else:
+            log.error("ACP error in /v1/responses: %s", exc)
+            return _upstream_http_error("openai", exc)
+    except Exception as exc:
+        if texts or tool_calls:
+            log.warning(
+                "Unexpected error in /v1/responses after partial output (chars=%d); preserving response: %s",
+                sum(len(t) for t in texts),
+                exc,
+            )
+            stop_reason = "length"
+            usage = await sessions.get_partial_usage(
+                last_session_id,
+                canon,
+                emitted_text="".join(texts),
+                emitted_thought="".join(thoughts),
+                emitted_tool_calls=tool_calls,
+            )
+            returning_response = True
+        else:
+            log.exception("Unexpected error in /v1/responses: %s", exc)
+            return _openai_error(500, "Internal gateway error", "server_error")
+    else:
+        returning_response = True
+    finally:
+        with anyio.CancelScope(shield=True):
+            await gen.aclose()
+            if not returning_response and pending_tool_sid:
+                await sessions.cancel_session_by_id(pending_tool_sid)
+
+    return JSONResponse(
+        build_openai_response_object(
+            response_id=response_id,
+            model=canon.model_spec.requested_model,
+            text="".join(texts),
+            thought="".join(thoughts),
+            tool_calls=tool_calls,
+            usage=usage,
+            stop_reason=stop_reason,
+        )
+    )
+
+
+async def _stream_openai_responses_api(
+    request: Request,
+    sessions: SessionManager,
+    canon: CanonicalRequest,
+    response_id: str,
+    *,
+    keepalive_interval: float = 15.0,
+    prefetched: Optional[_StreamPrefetch] = None,
+) -> AsyncIterator[str]:
+    encoder = OpenAIResponsesSSEEncoder(
+        response_id=response_id,
+        model=canon.model_spec.requested_model,
+    )
+    usage = UsageStats()
+    stop_reason = "end_turn"
+    if prefetched is not None:
+        prefetched.claimed = True
+    gen = prefetched.gen if prefetched is not None else sessions.stream_turn(canon)
+    next_task: Optional[asyncio.Task[TurnEvent]] = prefetched.next_task if prefetched is not None else None
+    scope_box: List[anyio.CancelScope] = prefetched.scope_box if prefetched is not None else []
+    pending_first: Optional[TurnEvent] = prefetched.first_event if prefetched is not None else None
+    prefetched_exhausted = bool(prefetched.exhausted) if prefetched is not None else False
+    prefetched_exc = prefetched.exc if prefetched is not None else None
+    pending_tool_sid: Optional[str] = (
+        pending_first.session_id
+        if pending_first is not None and pending_first.kind == "tool_calls" and pending_first.session_id
+        else None
+    )
+    last_session_id = ""
+    emitted_texts: List[str] = []
+    emitted_thoughts: List[str] = []
+    emitted_tools: List[ToolCallRecord] = []
+    done_emitted = False
+    try:
+        if prefetched_exc is not None:
+            raise prefetched_exc
+        while not prefetched_exhausted:
+            if pending_first is not None:
+                ev = pending_first
+                pending_first = None
+            else:
+                if next_task is None:
+                    scope_box = []
+                    next_task = asyncio.create_task(_next_turn_event_scoped(gen, scope_box))
+                if keepalive_interval > 0:
+                    done, _ = await asyncio.wait({next_task}, timeout=keepalive_interval)
+                    if not done:
+                        if await request.is_disconnected():
+                            return
+                        yield ": keepalive\n\n"
+                        continue
+                try:
+                    ev = await next_task
+                except StopAsyncIteration:
+                    next_task = None
+                    break
+                else:
+                    next_task = None
+
+            if ev.session_id:
+                last_session_id = ev.session_id
+            if ev.kind == "tool_calls" and ev.session_id:
+                pending_tool_sid = ev.session_id
+            if await request.is_disconnected():
+                return
+            if ev.kind == "thought":
+                emitted_thoughts.append(ev.text)
+                for frame in encoder.emit_thought(ev.text):
+                    yield frame
+            elif ev.kind == "text":
+                emitted_texts.append(ev.text)
+                for frame in encoder.emit_text(ev.text):
+                    yield frame
+            elif ev.kind == "tool_calls":
+                stop_reason = "tool_use"
+                emitted_tools.extend(ev.tool_calls)
+                if ev.usage is not None:
+                    usage = ev.usage
+                for frame in encoder.emit_tool_calls(ev.tool_calls):
+                    yield frame
+                break
+            elif ev.kind == "done":
+                stop_reason = ev.stop_reason
+                if ev.usage is not None:
+                    usage = ev.usage
+                break
+        done_emitted = True
+        for frame in encoder.emit_done(usage, stop_reason=stop_reason, has_tool_calls=bool(emitted_tools)):
+            yield frame
+        pending_tool_sid = None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if done_emitted:
+            log.warning("Streaming /v1/responses failed while flushing terminal frames: %s", exc)
+        elif emitted_texts or emitted_tools:
+            log.warning(
+                "Streaming /v1/responses interrupted after partial output (chars=%d); finalizing cleanly: %s",
+                sum(len(t) for t in emitted_texts),
+                exc,
+            )
+            fallback_reason = "tool_use" if emitted_tools else "length"
+            partial_usage = (
+                usage
+                if (emitted_tools and (usage.total_prompt_tokens > 0 or usage.total_completion_tokens > 0))
+                else await sessions.get_partial_usage(
+                    last_session_id,
+                    canon,
+                    emitted_text="".join(emitted_texts),
+                    emitted_thought="".join(emitted_thoughts),
+                    emitted_tool_calls=emitted_tools,
+                )
+            )
+            done_emitted = True
+            for frame in encoder.emit_done(partial_usage, stop_reason=fallback_reason, has_tool_calls=bool(emitted_tools)):
+                yield frame
+            pending_tool_sid = None
+        else:
+            log.error("Streaming /v1/responses failed: %s", exc)
+            is_429 = _is_rate_limit_acp_error(exc)
+            is_timeout = isinstance(exc, AcpProcessError) and exc.code == 504
+            msg = (
+                _UPSTREAM_429_MESSAGE
+                if is_429
+                else ("ACP upstream timed out" if is_timeout else "ACP stream error")
+            )
+            code = "rate_limit_exceeded" if is_429 else ("timeout" if is_timeout else "server_error")
+            for frame in encoder.emit_error(msg, code=code):
+                yield frame
+    finally:
+        await _cleanup_stream_step(sessions, gen, next_task, scope_box, pending_tool_sid)
 
 
 async def _next_turn_event_scoped(
@@ -1399,6 +1711,8 @@ async def _collect_anthropic_response(
     usage = UsageStats()
     stop_reason = "end_turn"
     last_session_id = ""
+    pending_tool_sid: Optional[str] = None
+    returning_response = False
 
     gen = sessions.stream_turn(canon)
     try:
@@ -1410,6 +1724,8 @@ async def _collect_anthropic_response(
             elif ev.kind == "text":
                 texts.append(ev.text)
             elif ev.kind == "tool_calls":
+                if ev.session_id:
+                    pending_tool_sid = ev.session_id
                 tool_calls.extend(ev.tool_calls)
                 stop_reason = ev.stop_reason
                 if ev.usage is not None:
@@ -1456,9 +1772,13 @@ async def _collect_anthropic_response(
         else:
             log.exception("Unexpected error in /v1/messages: %s", exc)
             return _anthropic_error(500, "Internal gateway error", "api_error")
+    else:
+        returning_response = True
     finally:
         with anyio.CancelScope(shield=True):
             await gen.aclose()
+            if not returning_response and pending_tool_sid:
+                await sessions.cancel_session_by_id(pending_tool_sid)
 
     return JSONResponse(
         build_anthropic_message_response(
@@ -1620,6 +1940,8 @@ async def _collect_gemini_response(
     usage = UsageStats()
     stop_reason = "end_turn"
     last_session_id = ""
+    pending_tool_sid: Optional[str] = None
+    returning_response = False
 
     gen = sessions.stream_turn(canon)
     try:
@@ -1631,6 +1953,8 @@ async def _collect_gemini_response(
             elif ev.kind == "text":
                 texts.append(ev.text)
             elif ev.kind == "tool_calls":
+                if ev.session_id:
+                    pending_tool_sid = ev.session_id
                 tool_calls.extend(ev.tool_calls)
                 stop_reason = ev.stop_reason
                 if ev.usage is not None:
@@ -1677,9 +2001,13 @@ async def _collect_gemini_response(
         else:
             log.exception("Unexpected error in Gemini generateContent: %s", exc)
             return _gemini_error(500, "Internal gateway error")
+    else:
+        returning_response = True
     finally:
         with anyio.CancelScope(shield=True):
             await gen.aclose()
+            if not returning_response and pending_tool_sid:
+                await sessions.cancel_session_by_id(pending_tool_sid)
 
     return JSONResponse(
         build_gemini_response(

@@ -626,6 +626,7 @@ class ManagedSession:
     tool_choice_name: str = ""
     account_id: str = DEFAULT_ACCOUNT_ID
     account_state_epoch: Optional[int] = None
+    account_identity: Optional[Tuple[float, float, str]] = None
     account_mgr_epoch: int = 0
     mcp_route: Optional[RegisteredMcpRoute] = None
     state: str = "IDLE"  # "IDLE" | "RUNNING" | "SUSPENDED_TOOL" | "CLOSED"
@@ -735,7 +736,7 @@ class SessionManager:
         recovered_partial_usage: Optional[UsageStats] = None,
         clear_recovered_partial: bool = False,
         last_step_index: int = -1,
-        last_byte_offset: int = 0,
+        last_byte_offset: Optional[int] = None,
     ) -> None:
         if not session_id:
             return
@@ -760,8 +761,8 @@ class SessionManager:
             meta.recovered_partial_usage = _clone_usage(recovered_partial_usage)
         if last_step_index > meta.last_transcript_step_index:
             meta.last_transcript_step_index = last_step_index
-        if last_byte_offset > meta.last_transcript_byte_offset:
-            meta.last_transcript_byte_offset = last_byte_offset
+        if last_byte_offset is not None and last_byte_offset != meta.last_transcript_byte_offset:
+            meta.last_transcript_byte_offset = max(0, last_byte_offset)
         cap = max(256, int(self.config.max_sessions) * 2)
         while len(self._recent_usage_meta) > cap:
             self._recent_usage_meta.popitem(last=False)
@@ -813,8 +814,8 @@ class SessionManager:
             )
             if max_idx > meta.last_transcript_step_index:
                 meta.last_transcript_step_index = max_idx
-            if new_off > meta.last_transcript_byte_offset:
-                meta.last_transcript_byte_offset = new_off
+            if new_off != meta.last_transcript_byte_offset:
+                meta.last_transcript_byte_offset = max(0, new_off)
 
             if _usage_has_tokens(step_usage):
                 reconciled = _reconcile_fallback_in_place(step_usage, meta.unreconciled_fallback_usage)
@@ -1025,6 +1026,15 @@ class SessionManager:
         with anyio.CancelScope(shield=True):
             async with self._index_io_lock:
                 await asyncio.to_thread(self._write_index_file_sync, self._index_path, payload)
+
+    async def _remove_index_file_serialized(self) -> None:
+        """Serialize removal of stale `session_index.json` when persistence is disabled."""
+        with anyio.CancelScope(shield=True):
+            async with self._index_io_lock:
+                try:
+                    await asyncio.to_thread(self._index_path.unlink, True)
+                except OSError as exc:
+                    log.debug("Failed to remove stale session_index.json: %s", exc)
 
     def _mark_session_retired_locked(self, session_id: str) -> None:
         if not session_id:
@@ -1264,9 +1274,13 @@ class SessionManager:
                 self._sticky_by_root.clear()
             self._cache_stats["manual_flushed"] += closed_idle
             payload: Optional[Dict[str, Any]] = None
-            if (include_resumable or include_sticky) and self._current_session_policy().persist_session_index:
+            remove_stale_index = False
+            if include_resumable or include_sticky:
                 self._index_dirty = False
-                payload = self._snapshot_index_payload_locked()
+                if self._current_session_policy().persist_session_index:
+                    payload = self._snapshot_index_payload_locked()
+                else:
+                    remove_stale_index = True
         if payload is not None:
             try:
                 await self._write_index_serialized(payload)
@@ -1275,6 +1289,8 @@ class SessionManager:
                     if not self._stopped:
                         self._index_dirty = True
                 log.debug("Failed to persist session_index.json after flush: %s", exc)
+        elif remove_stale_index:
+            await self._remove_index_file_serialized()
         return {
             "closed_idle": closed_idle,
             "cleared_resumable": cleared_res,
@@ -1353,6 +1369,8 @@ class SessionManager:
                 await self._write_index_serialized(final_payload)
             except OSError as exc:
                 log.debug("Failed to write session_index.json on shutdown: %s", exc)
+        elif not persist and self._index_path.is_file():
+            await self._remove_index_file_serialized()
 
     def stats_snapshot(self) -> Dict[str, Any]:
         idle = sum(1 for s in self._sessions.values() if s.state == "IDLE")
@@ -1590,7 +1608,8 @@ class SessionManager:
         idle_expired: List[str] = []
         idle_surplus: List[str] = []
         dead_proc_sids: List[str] = []
-        zombie_susp: List[Tuple[str, ManagedSession]] = []
+        zombie_susp: List[Tuple[str, ManagedSession, int, bool]] = []
+        tool_wait_ttl = max(0.0, float(policy.tool_wait_timeout))
         dirty = False
         async with self._meta_lock:
             surviving_idle: List[Tuple[float, str]] = []
@@ -1598,16 +1617,22 @@ class SessionManager:
                 if not sess.proc.alive:
                     dead_proc_sids.append(sid)
                 elif sess.state == "IDLE":
-                    if idle_ttl > 0 and (now - sess.last_used) > idle_ttl:
+                    if policy.session_reuse == "off" or (idle_ttl > 0 and (now - sess.last_used) > idle_ttl):
                         idle_expired.append(sid)
                     else:
                         surviving_idle.append((sess.last_used, sid))
-                elif sess.state == "SUSPENDED_TOOL" and (
-                    sess.active_turn is None
-                    or sess.active_turn.prompt_task.done()
-                    or (bool(sess.suspended_calls) and all(p.future.done() for p in sess.suspended_calls.values()))
-                ):
-                    zombie_susp.append((sid, sess))
+                elif sess.state == "SUSPENDED_TOOL":
+                    is_zombie = (
+                        sess.active_turn is None
+                        or sess.active_turn.prompt_task.done()
+                        or (bool(sess.suspended_calls) and any(p.future.done() for p in sess.suspended_calls.values()))
+                    )
+                    is_timed_out = tool_wait_ttl > 0 and (now - sess.last_used) > tool_wait_ttl
+                    if is_zombie or is_timed_out:
+                        should_cancel = is_timed_out or (
+                            sess.active_turn is not None and not sess.active_turn.prompt_task.done()
+                        )
+                        zombie_susp.append((sid, sess, sess.state_seq, should_cancel))
             if policy.max_idle_sessions > 0 and len(surviving_idle) > policy.max_idle_sessions:
                 surviving_idle.sort()
                 overflow = len(surviving_idle) - policy.max_idle_sessions
@@ -1666,12 +1691,13 @@ class SessionManager:
                     )
         for sid in dead_proc_sids:
             await self._destroy_session(sid, cancel_first=False, require_dead_proc=True)
-        for sid, zsess in zombie_susp:
+        for sid, zsess, zseq, should_cancel in zombie_susp:
             await self._destroy_session(
                 sid,
-                cancel_first=False,
+                cancel_first=should_cancel,
                 expected_states={"SUSPENDED_TOOL"},
                 expected_session=zsess,
+                expected_state_seq=zseq,
             )
         if self.account_manager is not None and self.config.account_idle_ttl > 0:
             await self.account_manager.hibernate_idle_pools(
@@ -1833,8 +1859,10 @@ class SessionManager:
         conv_root_key: str = "",
         conv_root_explicit: bool = False,
         exclude_account_ids: Optional[Set[str]] = None,
+        allow_excluded_fallback: bool = True,
         attempted_account_out: Optional[List[str]] = None,
         attempted_epoch_out: Optional[List[int]] = None,
+        attempted_identity_out: Optional[List[Tuple[float, float, str]]] = None,
     ) -> ManagedSession:
         await self._reserve_session_slot()
         out_req = outbound_req or req
@@ -1847,6 +1875,7 @@ class SessionManager:
         registered = False
         account_id = ""
         account_state_epoch: Optional[int] = None
+        account_identity: Optional[Tuple[float, float, str]] = None
         counted_account = ""
         create_started_at = time.monotonic()
 
@@ -1858,10 +1887,12 @@ class SessionManager:
                     active_counts=self.account_session_counts(),
                     busy_counts=self.account_busy_counts(),
                     exclude_account_ids=exclude_account_ids,
+                    allow_excluded_fallback=allow_excluded_fallback,
                     sticky_hit_out=sticky_hit_out,
                 )
                 if account_id:
                     account_state_epoch = self.account_manager.get_account_state_epoch(account_id)
+                    account_identity = self.account_manager.get_account_identity(account_id)
             else:
                 account_id, chosen_pool = DEFAULT_ACCOUNT_ID, self.pool
             local_acct_epoch = 0
@@ -1874,6 +1905,8 @@ class SessionManager:
                 attempted_account_out[:] = [account_id]
             if attempted_epoch_out is not None and account_state_epoch is not None:
                 attempted_epoch_out[:] = [account_state_epoch]
+            if attempted_identity_out is not None and account_identity is not None:
+                attempted_identity_out[:] = [account_identity]
             proc = await (chosen_pool.get_tool_process() if has_tools else chosen_pool.get_chat_process())
             tool_deque: NotifyDeque[PendingToolCall] = NotifyDeque()
             mcp_servers: List[Dict[str, Any]] = []
@@ -1999,6 +2032,7 @@ class SessionManager:
                 tool_choice_name=req.tool_choice_name,
                 account_id=account_id,
                 account_state_epoch=account_state_epoch,
+                account_identity=account_identity,
                 account_mgr_epoch=local_acct_epoch,
                 mcp_route=mcp_route,
                 state="RUNNING",
@@ -2074,8 +2108,12 @@ class SessionManager:
         serialized = [
             {
                 "role": m.role,
-                "text": m.text,
-                "images": [hashlib.sha256(img.data_b64.encode("ascii")).hexdigest()[:16] for img in m.images],
+                "text": m.hash_text if m.hash_text is not None else m.text,
+                "images": (
+                    list(m.image_digests)
+                    if m.image_digests
+                    else [hashlib.sha256(img.data_b64.encode("ascii")).hexdigest()[:16] for img in m.images]
+                ),
                 "tool_calls": [
                     {"name": tc.name, "args": tc.arguments}
                     for tc in m.tool_calls
@@ -2098,13 +2136,22 @@ class SessionManager:
     def _find_preceding_assistant_tool_calls(req: CanonicalRequest) -> Tuple[int, Tuple[ToolCallRecord, ...]]:
         """Locate the assistant message index and tool_calls immediately preceding the trailing tool_results batch."""
         idx = len(req.messages) - 1
-        while idx >= 0 and req.messages[idx].role in ("user", "system"):
-            if req.messages[idx].tool_results:
+        seen_tool_results = False
+        while idx >= 0:
+            msg = req.messages[idx]
+            if msg.role == "tool":
+                seen_tool_results = True
                 idx -= 1
-                break
-            idx -= 1
-        while idx >= 0 and req.messages[idx].role == "tool":
-            idx -= 1
+                continue
+            if msg.role in ("user", "system"):
+                if msg.tool_results:
+                    seen_tool_results = True
+                    idx -= 1
+                    continue
+                if not seen_tool_results:
+                    idx -= 1
+                    continue
+            break
         if idx >= 0 and req.messages[idx].role == "assistant" and req.messages[idx].tool_calls:
             return idx, req.messages[idx].tool_calls
         return -1, ()
@@ -2366,9 +2413,11 @@ class SessionManager:
                     preferred_account_id=ref.account_id
                 )
                 account_state_epoch = self.account_manager.get_account_state_epoch(acct_id) if acct_id else None
+                account_identity = self.account_manager.get_account_identity(acct_id) if acct_id else None
             else:
                 acct_id, chosen_pool = DEFAULT_ACCOUNT_ID, self.pool
                 account_state_epoch = None
+                account_identity = None
             local_acct_epoch = 0
             if acct_id:
                 async with self._meta_lock:
@@ -2450,6 +2499,8 @@ class SessionManager:
                 or (not raw_cfg_opts and eff_policy.allow_thought_inplace_switch and target_thought != ref.thought_level)
             ):
                 await proc.set_config_option(ref.session_id, thought_opt_id, target_thought)
+                if target_thought != ref.thought_level:
+                    self._cache_stats["thought_inplace_switches"] += 1
 
             sess = ManagedSession(
                 session_id=ref.session_id,
@@ -2465,6 +2516,7 @@ class SessionManager:
                 tool_choice_name=ref.tool_choice_name,
                 account_id=acct_id,
                 account_state_epoch=account_state_epoch,
+                account_identity=account_identity,
                 account_mgr_epoch=local_acct_epoch,
                 mcp_route=mcp_route,
                 state="RUNNING",
@@ -2882,6 +2934,7 @@ class SessionManager:
                             await self.account_manager.disable_account_for_upstream_ban(
                                 sess.account_id,
                                 reason=str(turn_exc),
+                                expected_identity=sess.account_identity,
                                 expected_epoch=sess.account_state_epoch,
                             )
                     raise AcpProcessError(
@@ -2939,10 +2992,14 @@ class SessionManager:
         sticky_strict = eff_policy.account_sticky_mode == "strict" and bool(sticky_account_id)
         ready_accts = self.account_manager.ready_account_count() if self.account_manager is not None else 1
         max_failover_attempts = min(3, ready_accts) if ready_accts >= 2 else 1
-        max_total_attempts = min(32, max(max_failover_attempts, ready_accts)) if ready_accts >= 2 else 1
+        max_total_attempts = (min(32, max(max_failover_attempts, ready_accts)) if ready_accts >= 2 else 1) + (
+            1 if reused_sess is not None else 0
+        )
         failed_accounts: Set[str] = set()
         rate_limit_failovers = 0
         non_ban_failovers = 0
+        same_acct_cold_retried = False
+        orig_reused_acct = reused_sess.account_id if reused_sess is not None else ""
 
         for attempt_idx in range(max_total_attempts):
             sess = reused_sess if attempt_idx == 0 else None
@@ -2953,6 +3010,7 @@ class SessionManager:
             if sess is None:
                 attempted_acct: List[str] = []
                 attempted_epoch: List[int] = []
+                attempted_identity: List[Tuple[float, float, str]] = []
                 sticky_hit_box: List[bool] = []
                 try:
                     sess = await self._create_session(
@@ -2961,15 +3019,26 @@ class SessionManager:
                         prompt_settings=eff_settings,
                         session_policy=eff_policy,
                         sticky_account_id=sticky_account_id or None,
-                        sticky_strict=sticky_strict,
+                        sticky_strict=sticky_strict or (same_acct_cold_retried and attempt_idx == 1),
                         sticky_hit_out=sticky_hit_box,
                         conv_root_key=conv_root_key,
                         conv_root_explicit=conv_root_explicit,
                         exclude_account_ids=failed_accounts if failed_accounts else None,
+                        allow_excluded_fallback=not bool(failed_accounts),
                         attempted_account_out=attempted_acct,
                         attempted_epoch_out=attempted_epoch,
+                        attempted_identity_out=attempted_identity,
                     )
                     used_sticky_pin = bool(sticky_hit_box and sticky_hit_box[0])
+                    if (
+                        same_acct_cold_retried
+                        and attempt_idx == 1
+                        and orig_reused_acct
+                        and sess.account_id != orig_reused_acct
+                    ):
+                        # Original slot became unavailable during same-account cold retry; count this hop as failover.
+                        failed_accounts.add(orig_reused_acct)
+                        non_ban_failovers += 1
                     if attempt_idx == 0:
                         if used_sticky_pin:
                             self._cache_stats["sticky_cold_hit"] += 1
@@ -2986,27 +3055,50 @@ class SessionManager:
                             )
                 except AcpProcessError as create_exc:
                     is_ban = self._is_account_disabled_exc(create_exc)
+                    if (
+                        same_acct_cold_retried
+                        and attempt_idx == 1
+                        and orig_reused_acct
+                        and attempted_acct
+                        and attempted_acct[0] != orig_reused_acct
+                    ):
+                        failed_accounts.add(orig_reused_acct)
+                        non_ban_failovers += 1
                     if is_ban and attempted_acct and self.account_manager is not None:
                         with anyio.CancelScope(shield=True):
                             await self.account_manager.disable_account_for_upstream_ban(
                                 attempted_acct[0],
                                 reason=str(create_exc),
+                                expected_identity=attempted_identity[0] if attempted_identity else None,
                                 expected_epoch=attempted_epoch[0] if attempted_epoch else None,
                             )
-                    # Only fail over when a specific account was selected and the failure is not a client 400 error.
+                    is_create_rl = (not is_ban) and (
+                        create_exc.code == 429
+                        or (
+                            create_exc.code not in (400, 401, 403, 404, 503, 504)
+                            and classify_upstream_error_code(str(create_exc)) == 429
+                        )
+                    )
+                    next_excluded = failed_accounts | ({attempted_acct[0]} if attempted_acct else set())
+                    # Only fail over when another un-excluded ready account actually exists.
                     has_remaining_ready = (
-                        self.account_manager is None or self.account_manager.ready_account_count() > 0
+                        self.account_manager is not None
+                        and self.account_manager.ready_account_count(exclude_account_ids=next_excluded) > 0
                     )
                     can_failover_create = (
                         is_ban and has_remaining_ready
                         if is_ban
                         else (
-                            (not (sticky_strict and attempted_acct and attempted_acct[0] == sticky_account_id))
+                            has_remaining_ready
+                            and (not (sticky_strict and attempted_acct and attempted_acct[0] == sticky_account_id))
                             and create_exc.code != 400
+                            and ((not is_create_rl) or (rate_limit_failovers < 1))
                             and non_ban_failovers + 1 < max_failover_attempts
                         )
                     )
                     if attempted_acct and can_failover_create and attempt_idx + 1 < max_total_attempts:
+                        if is_create_rl:
+                            rate_limit_failovers += 1
                         if not is_ban:
                             non_ban_failovers += 1
                         failed_accounts.add(attempted_acct[0])
@@ -3098,6 +3190,7 @@ class SessionManager:
                         await self.account_manager.disable_account_for_upstream_ban(
                             sess.account_id,
                             reason=str(turn_exc),
+                            expected_identity=sess.account_identity,
                             expected_epoch=sess.account_state_epoch,
                         )
                 # Cap 429 failover to 1 alternate account (2 attempts total ≈ 13s) so model-wide capacity
@@ -3111,8 +3204,32 @@ class SessionManager:
                         and classify_upstream_error_code(str(turn_exc)) == 429
                     )
                 )
+                # Allow one clean same-account cold rebuild when a reused IDLE/resumed session dies before output
+                # with a non-400/non-429/non-ban failure (including single-account and strict-sticky deployments).
+                if (
+                    attempt_idx == 0
+                    and incremental
+                    and not emitted_any
+                    and not is_ban
+                    and not is_rate_limit
+                    and turn_exc.code != 400
+                    and not same_acct_cold_retried
+                    and attempt_idx + 1 < max_total_attempts
+                ):
+                    same_acct_cold_retried = True
+                    if sess.account_id:
+                        sticky_account_id = sess.account_id
+                    log.warning(
+                        "Reused session %s on account %s failed before emitting output (%s); retrying once with a fresh session",
+                        sess.session_id[:8],
+                        sess.account_id,
+                        turn_exc,
+                    )
+                    continue
+                next_excluded = failed_accounts | ({sess.account_id} if sess.account_id else set())
                 has_remaining_ready = (
-                    self.account_manager is None or self.account_manager.ready_account_count() > 0
+                    self.account_manager is not None
+                    and self.account_manager.ready_account_count(exclude_account_ids=next_excluded) > 0
                 )
                 if is_ban:
                     can_failover = (not emitted_any) and has_remaining_ready and (attempt_idx + 1 < max_total_attempts)
@@ -3121,6 +3238,7 @@ class SessionManager:
                     strict_pinned_here = sticky_strict and (used_sticky_pin or (reused_sess is not None and sess.account_id == sticky_account_id))
                     can_failover = (
                         (not emitted_any)
+                        and has_remaining_ready
                         and (not strict_pinned_here)
                         and turn_exc.code != 400
                         and can_failover_429
@@ -3130,7 +3248,7 @@ class SessionManager:
                 if can_failover:
                     if is_rate_limit:
                         rate_limit_failovers += 1
-                    elif not is_ban:
+                    if not is_ban:
                         non_ban_failovers += 1
                     failed_accounts.add(sess.account_id)
                     log.warning(
@@ -3179,6 +3297,7 @@ class SessionManager:
         held_suspect_error_chunks: List[str] = []
         watch_step_idx = sess.last_transcript_step_index
         watch_byte_off = sess.last_transcript_byte_offset
+        last_watch_scan = turn_started_at
         seen_429_errors = 0
         seen_err_msg_count = 0
         last_seen_err_msg = ""
@@ -3282,20 +3401,27 @@ class SessionManager:
         try:
             while True:
                 # 1) Strict FIFO drain of all available stdout updates.
-                # Defer draining to Step 3 when prompt_task is already done (and no tool call is queued)
-                # so final error-only chunks arriving alongside RPC completion are inspected BEFORE yielding.
-                if not turn.prompt_task.done() or not turn.tool_deque.empty():
+                def _cancel_tool_items(items: Sequence[PendingToolCall], reason_msg: str) -> None:
+                    for pending_item in items:
+                        if not pending_item.future.done():
+                            pending_item.future.set_exception(ToolCallCancelledError(reason_msg))
+
+                # Defer draining to Step 3 whenever prompt_task is already done so final error-only chunks
+                # arriving alongside RPC completion are inspected BEFORE yielding, and stale tool futures fail fast.
+                if not turn.prompt_task.done():
                     for ev in _drain_updates_fifo():
                         yield ev
+                elif not turn.tool_deque.empty():
+                    _cancel_tool_items(turn.tool_deque.pop_all(), "Prompt task already finished")
 
-                # 2) Check for live (non-cancelled) virtual MCP tool calls.
-                if not turn.tool_deque.empty():
+                # 2) Check for live (non-cancelled) virtual MCP tool calls while prompt_task is still active.
+                if not turn.prompt_task.done() and not turn.tool_deque.empty():
                     last_activity = time.monotonic()
                     batch = [p for p in turn.tool_deque.pop_all() if not p.future.done()]
                     debounce_s = self.config.tool_batch_debounce_ms / 1000.0
                     if batch and debounce_s > 0:
                         deadline = time.monotonic() + debounce_s
-                        while True:
+                        while not turn.prompt_task.done():
                             rem = deadline - time.monotonic()
                             if rem <= 0:
                                 break
@@ -3303,7 +3429,7 @@ class SessionManager:
                             tool_wait = asyncio.create_task(turn.tool_deque.wait_nonempty())
                             try:
                                 done, pending = await asyncio.wait(
-                                    {upd_wait, tool_wait},
+                                    {turn.prompt_task, upd_wait, tool_wait},
                                     timeout=rem,
                                     return_when=asyncio.FIRST_COMPLETED,
                                 )
@@ -3315,13 +3441,18 @@ class SessionManager:
                                             await w
                                         except (asyncio.CancelledError, Exception):
                                             pass
-                            if not done:
+                            if not done or turn.prompt_task.done():
                                 break
                             for ev in _drain_updates_fifo():
                                 yield ev
                             for p in turn.tool_deque.pop_all():
                                 if not p.future.done():
                                     batch.append(p)
+
+                    if turn.prompt_task.done():
+                        _cancel_tool_items(batch, "Prompt task ended during tool debounce")
+                        _cancel_tool_items(turn.tool_deque.pop_all(), "Prompt task ended during tool debounce")
+                        continue
 
                     # Final FIFO flush of any trailing text before dispatching tools.
                     flushed_before_tool = _drain_updates_fifo()
@@ -3345,8 +3476,8 @@ class SessionManager:
                         after_step_index=sess.last_transcript_step_index,
                         byte_offset=sess.last_transcript_byte_offset,
                     )
-                    if new_off > sess.last_transcript_byte_offset:
-                        sess.last_transcript_byte_offset = new_off
+                    if new_off != sess.last_transcript_byte_offset:
+                        sess.last_transcript_byte_offset = max(0, new_off)
                     if _usage_has_tokens(tr_all_usage):
                         sess.last_transcript_step_index = max_step_idx
                         tool_upstream_usage = _reconcile_fallback_in_place(
@@ -3403,6 +3534,26 @@ class SessionManager:
                     synth_cl = _subtract_usage_clamped(tool_client_usage, pre_cl)
                     if _usage_has_tokens(synth_cl):
                         _accumulate_usage(turn.client_unreconciled_fallback_usage, synth_cl)
+
+                    susp_sig: Tuple[Tuple[str, str], ...] = ()
+                    susp_anchor = ""
+                    if not is_oneshot:
+                        # Run anchor hashing and sticky write BEFORE clearing usage ledgers or recording outcome.
+                        if self.config.allow_signature_tool_resume:
+                            susp_sig = self._tool_batch_signature(batch_records)
+                            susp_anchor = await asyncio.to_thread(
+                                self._conversation_anchor, req.messages, req.tools_fingerprint
+                            )
+                        await self._record_sticky_binding(
+                            sess,
+                            req,
+                            policy=turn_policy,
+                            extra_messages=1,
+                        )
+                        if turn.prompt_task.done():
+                            _cancel_tool_items(batch, "Prompt task ended before tool dispatch")
+                            _cancel_tool_items(turn.tool_deque.pop_all(), "Prompt task ended before tool dispatch")
+                            continue
 
                     # `rpc_reported_usage` tracks ONLY the current `session/prompt` RPC (never prior rounds).
                     _accumulate_usage(turn.rpc_reported_usage, tool_upstream_usage)
@@ -3471,45 +3622,43 @@ class SessionManager:
                         )
                         return
 
-                    # Compute signature/anchor outside `_meta_lock` (skip both entirely unless signature resume is opt-in).
-                    if self.config.allow_signature_tool_resume:
-                        susp_sig = self._tool_batch_signature(batch_records)
-                        susp_anchor = await asyncio.to_thread(
-                            self._conversation_anchor, req.messages, req.tools_fingerprint
-                        )
-                    else:
-                        susp_sig = ()
-                        susp_anchor = ""
+                    prompt_ended_mid_dispatch = False
                     async with self._meta_lock:
-                        if sess.state == "CLOSED" or sess.session_id not in self._sessions:
-                            for p in batch:
-                                if not p.future.done():
-                                    p.future.set_exception(ToolCallCancelledError("Session closed"))
+                        if turn.prompt_task.done():
+                            _cancel_tool_items(batch, "Prompt task ended before tool dispatch")
+                            _cancel_tool_items(turn.tool_deque.pop_all(), "Prompt task ended before tool dispatch")
+                            prompt_ended_mid_dispatch = True
+                        elif sess.state == "CLOSED" or sess.session_id not in self._sessions:
+                            _cancel_tool_items(batch, "Session closed")
                             raise AcpProcessError("ACP session closed before tool dispatch")
-                        sess.suspended_calls = {p.record.call_id: p for p in batch}
-                        sess.suspended_order = tuple(p.record.call_id for p in batch)
-                        sess.suspended_signature = susp_sig
-                        sess.suspended_anchor = susp_anchor
-                        sess.last_used = time.monotonic()
-                        sess.state = "SUSPENDED_TOOL"
-                        sess.state_seq += 1
-                        for cid in sess.suspended_calls:
-                            self._suspended_by_call_id[cid] = sess.session_id
-                        if turn_policy.tool_wait_timeout > 0:
-                            sess.suspended_watchdog = asyncio.create_task(
-                                self._suspended_watchdog(sess.session_id, turn_policy.tool_wait_timeout),
-                                name=f"acp-tool-watchdog-{sess.session_id[:8]}",
-                            )
                         else:
-                            sess.suspended_watchdog = None
-                        suspended_for_tool = True
-                    with anyio.CancelScope(shield=True):
-                        await self._record_sticky_binding(
-                            sess,
-                            req,
-                            policy=turn_policy,
-                            extra_messages=1,
-                        )
+                            sess.suspended_calls = {p.record.call_id: p for p in batch}
+                            sess.suspended_order = tuple(p.record.call_id for p in batch)
+                            sess.suspended_signature = susp_sig
+                            sess.suspended_anchor = susp_anchor
+                            sess.last_used = time.monotonic()
+                            sess.state = "SUSPENDED_TOOL"
+                            sess.state_seq += 1
+                            susp_seq = sess.state_seq
+                            for cid in sess.suspended_calls:
+                                self._suspended_by_call_id[cid] = sess.session_id
+                            if turn_policy.tool_wait_timeout > 0:
+                                sess.suspended_watchdog = asyncio.create_task(
+                                    self._suspended_watchdog(
+                                        sess.session_id,
+                                        turn_policy.tool_wait_timeout,
+                                        expected_state_seq=susp_seq,
+                                    ),
+                                    name=f"acp-tool-watchdog-{sess.session_id[:8]}",
+                                )
+                            else:
+                                sess.suspended_watchdog = None
+                            suspended_for_tool = True
+                    if prompt_ended_mid_dispatch:
+                        # Preserve undelivered client usage and allow Step 3 to report incremental delta or RPC failure.
+                        turn.client_unbilled_usage = tool_client_usage
+                        outcome_recorded = False
+                        continue
                     yield TurnEvent(
                         kind="tool_calls",
                         tool_calls=batch_records,
@@ -3584,8 +3733,8 @@ class SessionManager:
                     new_off = tr_scan.new_byte_offset
                     if max_step_idx > sess.last_transcript_step_index:
                         sess.last_transcript_step_index = max_step_idx
-                    if new_off > sess.last_transcript_byte_offset:
-                        sess.last_transcript_byte_offset = new_off
+                    if new_off != sess.last_transcript_byte_offset:
+                        sess.last_transcript_byte_offset = max(0, new_off)
 
                     # Detect silent agy acp fatal error terminations (e.g. 8x HTTP 429 RESOURCE_EXHAUSTED followed by
                     # an ~84-char / 21-token error string and stopReason="end_turn" with zero PLANNER_RESPONSE & zero
@@ -3774,6 +3923,18 @@ class SessionManager:
                     sess.active_turn = None
                     sess.proc.detach_session_deque(sess.session_id)
                     sess.last_used = time.monotonic()
+                    # Record completed upstream usage under a shielded scope BEFORE any cancellable post-turn awaits.
+                    if not outcome_recorded and self.account_manager is not None:
+                        with anyio.CancelScope(shield=True):
+                            await self.account_manager.record_request_outcome(
+                                sess.account_id,
+                                ok=True,
+                                usage=final_usage,
+                                protocol=req.protocol,
+                                model=req.model_spec.requested_model,
+                                started_at=turn_started_at,
+                            )
+                        outcome_recorded = True
 
                     await self._record_sticky_binding(
                         sess,
@@ -3864,17 +4025,6 @@ class SessionManager:
                                     cancel_first=False,
                                     expected_states={"IDLE"},
                                 )
-                    if self.account_manager is not None:
-                        with anyio.CancelScope(shield=True):
-                            await self.account_manager.record_request_outcome(
-                                sess.account_id,
-                                ok=True,
-                                usage=final_usage,
-                                protocol=req.protocol,
-                                model=req.model_spec.requested_model,
-                                started_at=turn_started_at,
-                            )
-                        outcome_recorded = True
                     yield TurnEvent(
                         kind="done",
                         usage=final_client_usage,
@@ -3912,7 +4062,11 @@ class SessionManager:
                     max_429_retries > 0
                     and round_emitted_count == 0
                 )
-                wait_timeout = min(rem_phase, rem_idle, 1.5) if watch_active else min(rem_phase, rem_idle)
+                wait_timeout = (
+                    min(rem_phase, rem_idle, max(0.05, 1.5 - (now_m - last_watch_scan)))
+                    if watch_active
+                    else min(rem_phase, rem_idle)
+                )
 
                 upd_waiter = asyncio.create_task(turn.update_deque.wait_nonempty())
                 tool_waiter = asyncio.create_task(turn.tool_deque.wait_nonempty())
@@ -3931,8 +4085,15 @@ class SessionManager:
                             except (asyncio.CancelledError, Exception):
                                 pass
 
-                if not done:
-                    if watch_active:
+                should_scan_watch = (
+                    watch_active
+                    and not turn.prompt_task.done()
+                    and turn.tool_deque.empty()
+                    and (not done or (time.monotonic() - last_watch_scan) >= 1.5)
+                )
+                if should_scan_watch or not done:
+                    if should_scan_watch:
+                        last_watch_scan = time.monotonic()
                         w_scan = await asyncio.to_thread(
                             _scan_transcript_steps,
                             sess.proc.gemini_dir,
@@ -3942,8 +4103,8 @@ class SessionManager:
                         )
                         if w_scan.max_step_index > watch_step_idx:
                             watch_step_idx = w_scan.max_step_index
-                        if w_scan.new_byte_offset > watch_byte_off:
-                            watch_byte_off = w_scan.new_byte_offset
+                        if w_scan.new_byte_offset != watch_byte_off:
+                            watch_byte_off = max(0, w_scan.new_byte_offset)
                         if w_scan.planner_steps > 0:
                             # Reset trailing counters on any PLANNER_RESPONSE (including a late-flushed prior round)
                             # without permanently disabling watching for subsequent 429 retries in this round.
@@ -3981,30 +4142,35 @@ class SessionManager:
                                 f"Upstream rate limited (HTTP 429) after {seen_429_errors} retries: {last_seen_err_msg}",
                                 code=429,
                             )
-                    now_after = time.monotonic()
-                    if now_after >= last_activity + idle_cap:
-                        raise AcpProcessError(
-                            f"ACP upstream stream stalled with no output for {idle_cap}s "
-                            f"(session={sess.session_id[:8]}, model={sess.model}, chunks={emitted_event_count})",
-                            code=504,
-                        )
-                    if now_after >= phase_deadline:
-                        raise AcpProcessError(
-                            f"ACP generation phase timed out after {self.config.turn_timeout}s "
-                            f"(session={sess.session_id[:8]}, model={sess.model}, chunks={emitted_event_count})",
-                            code=504,
-                        )
+                    if not done:
+                        now_after = time.monotonic()
+                        if now_after >= last_activity + idle_cap:
+                            raise AcpProcessError(
+                                f"ACP upstream stream stalled with no output for {idle_cap}s "
+                                f"(session={sess.session_id[:8]}, model={sess.model}, chunks={emitted_event_count})",
+                                code=504,
+                            )
+                        if now_after >= phase_deadline:
+                            raise AcpProcessError(
+                                f"ACP generation phase timed out after {self.config.turn_timeout}s "
+                                f"(session={sess.session_id[:8]}, model={sess.model}, chunks={emitted_event_count})",
+                                code=504,
+                            )
                     continue
 
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+        except BaseException as exc:
+            is_cancelled = isinstance(exc, asyncio.CancelledError)
+            if not is_cancelled and not isinstance(exc, Exception):
+                raise
             partial_upstream: Optional[UsageStats] = None
             if (
-                emitted_event_count > 0
-                or bool(emitted_text_parts)
-                or bool(emitted_thought_parts)
-                or _usage_has_tokens(turn.unbilled_turn_usage)
+                not outcome_recorded
+                and (
+                    emitted_event_count > 0
+                    or bool(emitted_text_parts)
+                    or bool(emitted_thought_parts)
+                    or _usage_has_tokens(turn.unbilled_turn_usage)
+                )
             ):
                 with anyio.CancelScope(shield=True):
                     p_all, p_ok, p_errs, p_idx, p_off = await asyncio.to_thread(
@@ -4016,8 +4182,8 @@ class SessionManager:
                     )
                     if p_idx > sess.last_transcript_step_index:
                         sess.last_transcript_step_index = p_idx
-                    if p_off > sess.last_transcript_byte_offset:
-                        sess.last_transcript_byte_offset = p_off
+                    if p_off != sess.last_transcript_byte_offset:
+                        sess.last_transcript_byte_offset = max(0, p_off)
                     emitted_txt = "".join(emitted_text_parts)
                     emitted_th = "".join(emitted_thought_parts)
                     comp_est = estimate_tokens_from_text(emitted_txt + emitted_th)
@@ -4069,17 +4235,19 @@ class SessionManager:
                         last_step_index=sess.last_transcript_step_index,
                         last_byte_offset=sess.last_transcript_byte_offset,
                     )
-            if not outcome_recorded and self.account_manager is not None:
+            if not outcome_recorded and self.account_manager is not None and (not is_cancelled or partial_upstream is not None):
                 with anyio.CancelScope(shield=True):
                     await self.account_manager.record_request_outcome(
                         sess.account_id,
-                        ok=False,
-                        error=str(exc),
+                        ok=is_cancelled,
+                        error="" if is_cancelled else str(exc),
                         usage=partial_upstream,
                         protocol=req.protocol,
                         model=req.model_spec.requested_model,
                         started_at=turn_started_at,
+                        cancelled=is_cancelled,
                     )
+                outcome_recorded = True
             raise
         finally:
             if not suspended_for_tool and not completed:
@@ -4087,16 +4255,38 @@ class SessionManager:
                 if not sess.proc.alive:
                     await self.cleanup_dead_proc_sessions()
 
-    async def _suspended_watchdog(self, session_id: str, delay_s: float) -> None:
+    async def _suspended_watchdog(
+        self,
+        session_id: str,
+        delay_s: float,
+        *,
+        expected_state_seq: Optional[int] = None,
+    ) -> None:
+        wait_s = max(0.0, float(delay_s))
         try:
-            await asyncio.sleep(delay_s)
-            sess = self._sessions.get(session_id)
-            if sess is not None and sess.state == "SUSPENDED_TOOL":
+            while True:
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+                cur_timeout = float(self._current_session_policy().tool_wait_timeout)
+                if cur_timeout <= 0:
+                    return
+                sess = self._sessions.get(session_id)
+                if sess is None or sess.state != "SUSPENDED_TOOL":
+                    return
+                if expected_state_seq is not None and sess.state_seq != expected_state_seq:
+                    return
+                remaining = cur_timeout - (time.monotonic() - sess.last_used)
+                if remaining > 0.25:
+                    wait_s = remaining
+                    continue
                 log.warning("Suspended tool session %s timed out waiting for client tool_result", session_id)
                 await self._destroy_session(
                     session_id,
                     cancel_first=True,
                     expected_states={"SUSPENDED_TOOL"},
+                    expected_session=sess,
+                    expected_state_seq=expected_state_seq,
                 )
+                return
         except asyncio.CancelledError:
             raise

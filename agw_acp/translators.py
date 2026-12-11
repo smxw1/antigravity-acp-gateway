@@ -234,7 +234,7 @@ class ToolNameMapper:
 
 
 _SCHEMA_CACHE_LOCK = threading.Lock()
-_SCHEMA_CACHE: "collections.OrderedDict[Tuple[int, int, str], str]" = collections.OrderedDict()
+_SCHEMA_CACHE: "collections.OrderedDict[Tuple[int, int, bool, str], str]" = collections.OrderedDict()
 _SCHEMA_CACHE_MAX_ENTRIES = 512
 
 
@@ -243,13 +243,14 @@ def sanitize_json_schema(
     *,
     max_nodes: int = 2000,
     max_depth: int = 16,
+    force_root_object: bool = True,
 ) -> Dict[str, Any]:
     """Sanitize a JSON Schema for MCP / Antigravity ACP compatibility with strict node/depth caps and LRU cache."""
-    cache_key: Optional[Tuple[int, int, str]] = None
+    cache_key: Optional[Tuple[int, int, bool, str]] = None
     if isinstance(schema, dict):
         try:
             raw_ser = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-            cache_key = (max_nodes, max_depth, hashlib.sha256(raw_ser.encode("utf-8")).hexdigest())
+            cache_key = (max_nodes, max_depth, bool(force_root_object), hashlib.sha256(raw_ser.encode("utf-8")).hexdigest())
         except (TypeError, ValueError, RecursionError):
             cache_key = None
         if cache_key is not None:
@@ -323,15 +324,23 @@ def sanitize_json_schema(
 
         if "properties" in out and "type" not in out:
             out["type"] = "object"
+        if "properties" in out and "required" in out and isinstance(out["properties"], dict):
+            kept_props = out["properties"]
+            filtered_req = [req_key for req_key in out["required"] if req_key in kept_props]
+            if filtered_req:
+                out["required"] = filtered_req
+            else:
+                out.pop("required", None)
         return out or {"type": "object", "properties": {}}
 
     cleaned = _clean(schema if isinstance(schema, dict) else {}, 0)
     if not isinstance(cleaned, dict):
         cleaned = {"type": "object", "properties": {}}
-    if cleaned.get("type") != "object":
-        cleaned["type"] = "object"
-    if "properties" not in cleaned or not isinstance(cleaned["properties"], dict):
-        cleaned["properties"] = {}
+    if force_root_object:
+        if cleaned.get("type") != "object":
+            cleaned["type"] = "object"
+        if "properties" not in cleaned or not isinstance(cleaned["properties"], dict):
+            cleaned["properties"] = {}
     if cache_key is not None:
         try:
             serialized = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
@@ -1097,8 +1106,12 @@ def _normalize_fallback_messages(body: Dict[str, Any], *, protocol: str) -> List
                 raw_args = item.get("arguments", "{}")
                 if protocol == "openai":
                     tc_obj = {"id": cid, "type": "function", "function": {"name": name, "arguments": raw_args}}
-                    if derived and derived[-1].get("role") == "assistant" and isinstance(derived[-1].get("tool_calls"), list):
-                        derived[-1]["tool_calls"].append(tc_obj)
+                    if derived and derived[-1].get("role") == "assistant":
+                        prev_tcs = derived[-1].get("tool_calls")
+                        if isinstance(prev_tcs, list):
+                            prev_tcs.append(tc_obj)
+                        else:
+                            derived[-1]["tool_calls"] = [tc_obj]
                     else:
                         derived.append({"role": "assistant", "content": "", "tool_calls": [tc_obj]})
                 else:
@@ -1179,7 +1192,9 @@ def _normalize_fallback_messages(body: Dict[str, Any], *, protocol: str) -> List
                                     "type": "tool_use",
                                     "id": tid,
                                     "name": tname,
-                                    "input": _parse_tool_arguments(fn.get("arguments", "{}")),
+                                    "input": _parse_tool_arguments(
+                                        fn.get("arguments") if "arguments" in fn else rtc.get("arguments", "{}")
+                                    ),
                                 }
                             )
                     if blocks:
@@ -1322,7 +1337,9 @@ def parse_openai_request(
         seen_non_system = True
 
         if role in ("tool", "function"):
-            call_id = str(msg.get("tool_call_id") or msg.get("name") or "").strip()
+            raw_tc_id = str(msg.get("tool_call_id") or "").strip()
+            raw_fn_name = str(msg.get("name") or "").strip()
+            call_id = raw_tc_id or (f"call_{raw_fn_name}" if role == "function" and raw_fn_name else raw_fn_name)
             if not call_id:
                 raise ValueError("Tool message missing 'tool_call_id'")
             content_str = _flatten_content_to_text(msg.get("content"))
@@ -1344,9 +1361,10 @@ def parse_openai_request(
                 if not isinstance(raw_tc, dict):
                     continue
                 fn = raw_tc.get("function") if isinstance(raw_tc.get("function"), dict) else {}
-                tc_id = str(raw_tc.get("id") or f"call_{uuid.uuid4().hex[:12]}")
+                tc_id = str(raw_tc.get("id") or f"call_{msg_idx}_{len(tcs)}")
                 tc_name = str(fn.get("name") or raw_tc.get("name") or "")
-                parsed_args = _parse_tool_arguments(fn.get("arguments", "{}"))
+                raw_args_val = fn.get("arguments") if "arguments" in fn else raw_tc.get("arguments", "{}")
+                parsed_args = _parse_tool_arguments(raw_args_val)
                 if tc_name:
                     tcs.append(ToolCallRecord(call_id=tc_id, name=tc_name, arguments=parsed_args))
             # Support legacy OpenAI assistant `function_call` field
@@ -1536,7 +1554,7 @@ def parse_openai_request(
             if js_schema is not None:
                 try:
                     schema_txt = json.dumps(
-                        sanitize_json_schema(js_schema, max_nodes=max_schema_nodes),
+                        sanitize_json_schema(js_schema, max_nodes=max_schema_nodes, force_root_object=False),
                         ensure_ascii=False,
                         allow_nan=False,
                     )[:8000]
@@ -1682,7 +1700,7 @@ def parse_anthropic_request(
                         continue
                     btype = str(block.get("type") or "").strip().lower()
                     if btype == "tool_use":
-                        tc_id = str(block.get("id") or f"toolu_{uuid.uuid4().hex[:12]}")
+                        tc_id = str(block.get("id") or f"toolu_{msg_idx}_{len(tcs)}")
                         tc_name = str(block.get("name") or "")
                         tc_input = _parse_tool_arguments(block.get("input"))
                         if tc_name:
@@ -2336,7 +2354,7 @@ def parse_gemini_request(
             if isinstance(raw_rschema, dict):
                 try:
                     schema_txt = json.dumps(
-                        sanitize_json_schema(raw_rschema, max_nodes=max_schema_nodes),
+                        sanitize_json_schema(raw_rschema, max_nodes=max_schema_nodes, force_root_object=False),
                         ensure_ascii=False,
                         allow_nan=False,
                     )[:8000]
@@ -3614,3 +3632,470 @@ def format_gemini_single_model(model_id: str, *, display_name: str = "") -> Dict
         "description": f"Antigravity ACP {mid}",
         "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
     }
+
+
+def parse_openai_responses_request(
+    body: Dict[str, Any],
+    *,
+    default_model: str = "gemini-4-carbon",
+    default_thought_level: str = "low",
+    max_image_bytes: int = 10 * 1024 * 1024,
+    max_total_image_bytes: int = 20 * 1024 * 1024,
+    max_images: int = 16,
+    history_keep_images: int = 4,
+    max_schema_nodes: int = 2000,
+    max_tools: int = 128,
+) -> CanonicalRequest:
+    """Normalize an OpenAI Responses API (`POST /v1/responses`) JSON payload into CanonicalRequest."""
+    if not isinstance(body, dict):
+        raise ValueError("Request body must be a JSON object")
+    prev_id = body.get("previous_response_id")
+    if prev_id is not None and str(prev_id).strip():
+        raise ValueError(
+            "Field 'previous_response_id' is not supported; pass the full stateless 'input' list "
+            "(optionally with 'prompt_cache_key' for cross-turn ACP session reuse)"
+        )
+    conv_ref = body.get("conversation")
+    if conv_ref is not None and (not isinstance(conv_ref, str) or conv_ref.strip()):
+        raise ValueError("Field 'conversation' is not supported; pass the full stateless 'input' list")
+    instructions = body.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        raise ValueError("Field 'instructions' must be a string")
+    raw_stream = body.get("stream")
+    if raw_stream is not None and not isinstance(raw_stream, bool):
+        raise ValueError("Field 'stream' must be a boolean")
+    raw_input = body.get("input")
+    if raw_input is not None and not isinstance(raw_input, (str, list)):
+        raise ValueError("Field 'input' must be a string or a list of input items")
+    if raw_input is None and not body.get("messages") and not (isinstance(instructions, str) and instructions.strip()):
+        raise ValueError("Field 'input' is required")
+
+    adapted: Dict[str, Any] = dict(body)
+    reasoning = body.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, dict):
+        raise ValueError("Field 'reasoning' must be an object")
+    if isinstance(reasoning, dict) and not adapted.get("reasoning_effort"):
+        effort = reasoning.get("effort")
+        if isinstance(effort, str) and effort.strip():
+            adapted["reasoning_effort"] = effort.strip()
+
+    text_cfg = body.get("text")
+    if text_cfg is not None and not isinstance(text_cfg, dict):
+        raise ValueError("Field 'text' must be an object")
+    if isinstance(text_cfg, dict) and "response_format" not in adapted:
+        fmt = text_cfg.get("format")
+        if isinstance(fmt, dict):
+            ftype = str(fmt.get("type") or "").strip().lower()
+            if ftype == "json_object":
+                adapted["response_format"] = {"type": "json_object"}
+            elif ftype == "json_schema":
+                adapted["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": str(fmt.get("name") or "response"),
+                        "schema": fmt.get("schema"),
+                    },
+                }
+
+    raw_tc = body.get("tool_choice")
+    if isinstance(raw_tc, dict):
+        tc_type = str(raw_tc.get("type") or "").strip().lower()
+        tc_name = str(raw_tc.get("name") or "").strip()
+        if tc_type == "function" and tc_name and not isinstance(raw_tc.get("function"), dict):
+            adapted["tool_choice"] = {"type": "function", "function": {"name": tc_name}}
+
+    return parse_openai_request(
+        adapted,
+        default_model=default_model,
+        default_thought_level=default_thought_level,
+        max_image_bytes=max_image_bytes,
+        max_total_image_bytes=max_total_image_bytes,
+        max_images=max_images,
+        history_keep_images=history_keep_images,
+        max_schema_nodes=max_schema_nodes,
+        max_tools=max_tools,
+    )
+
+
+def _usage_to_responses_dict(usage: UsageStats) -> Dict[str, Any]:
+    input_tokens = max(0, usage.total_prompt_tokens)
+    output_tokens = max(0, usage.total_completion_tokens)
+    return {
+        "input_tokens": input_tokens,
+        "input_tokens_details": {
+            "cached_tokens": max(0, usage.cached_read_tokens),
+        },
+        "output_tokens": output_tokens,
+        "output_tokens_details": {
+            "reasoning_tokens": max(0, usage.thought_tokens),
+        },
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _responses_envelope(
+    *,
+    response_id: str,
+    model: str,
+    created_at: int,
+    status: str,
+    output: List[Dict[str, Any]],
+    output_text: str,
+    usage: Optional[Dict[str, Any]],
+    error: Optional[Dict[str, Any]] = None,
+    incomplete_details: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "error": error,
+        "incomplete_details": incomplete_details,
+        "model": model,
+        "output": output,
+        "output_text": output_text,
+        "parallel_tool_calls": True,
+        "usage": usage,
+    }
+
+
+def _responses_incomplete_reason(stop_reason: str, *, has_tool_calls: bool = False) -> Optional[str]:
+    mapped = map_acp_stop_reason_openai(stop_reason, has_tool_calls=has_tool_calls)
+    if mapped == "length":
+        return "max_output_tokens"
+    if mapped == "content_filter":
+        return "content_filter"
+    return None
+
+
+def build_openai_response_object(
+    *,
+    response_id: str,
+    model: str,
+    text: str,
+    thought: str = "",
+    tool_calls: Sequence[ToolCallRecord] = (),
+    usage: Optional[UsageStats] = None,
+    stop_reason: str = "end_turn",
+    created_at: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Format a complete non-streaming OpenAI Responses API (`object: 'response'`) payload."""
+    ts = int(time.time()) if created_at is None else int(created_at)
+    output: List[Dict[str, Any]] = []
+    if thought:
+        output.append(
+            {
+                "id": f"rs_{uuid.uuid4().hex[:24]}",
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": thought}],
+            }
+        )
+    if text or (not tool_calls and not thought):
+        output.append(
+            {
+                "id": f"msg_{uuid.uuid4().hex[:24]}",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        )
+    for tc in tool_calls:
+        output.append(
+            {
+                "id": f"fc_{uuid.uuid4().hex[:24]}",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": tc.call_id,
+                "name": tc.name,
+                "arguments": json.dumps(tc.arguments, ensure_ascii=False, separators=(",", ":")),
+            }
+        )
+    incomplete_reason = _responses_incomplete_reason(stop_reason, has_tool_calls=bool(tool_calls))
+    return _responses_envelope(
+        response_id=response_id,
+        model=model,
+        created_at=ts,
+        status="incomplete" if incomplete_reason else "completed",
+        output=output,
+        output_text=text,
+        usage=_usage_to_responses_dict(usage or UsageStats()),
+        incomplete_details={"reason": incomplete_reason} if incomplete_reason else None,
+    )
+
+
+class OpenAIResponsesSSEEncoder:
+    """Stateful encoder emitting typed OpenAI Responses API SSE frames with monotonic `sequence_number`."""
+
+    def __init__(self, *, response_id: str, model: str, created_at: Optional[int] = None) -> None:
+        self.response_id = response_id
+        self.model = model
+        self.created_at = int(time.time()) if created_at is None else int(created_at)
+        self._seq = 0
+        self._started = False
+        self._completed_items: List[Dict[str, Any]] = []
+        self._reasoning_id: Optional[str] = None
+        self._reasoning_index: int = -1
+        self._reasoning_parts: List[str] = []
+        self._msg_id: Optional[str] = None
+        self._msg_index: int = -1
+        self._msg_parts: List[str] = []
+        self._all_text_parts: List[str] = []
+
+    def _frame(self, event_type: str, payload: Dict[str, Any]) -> str:
+        body = {"type": event_type, "sequence_number": self._seq, **payload}
+        self._seq += 1
+        return f"event: {event_type}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
+
+    def _ensure_started(self, out: List[str]) -> None:
+        if self._started:
+            return
+        self._started = True
+        env = _responses_envelope(
+            response_id=self.response_id,
+            model=self.model,
+            created_at=self.created_at,
+            status="in_progress",
+            output=[],
+            output_text="",
+            usage=None,
+        )
+        out.append(self._frame("response.created", {"response": env}))
+        out.append(self._frame("response.in_progress", {"response": env}))
+
+    def _close_reasoning(self, out: List[str]) -> None:
+        if self._reasoning_id is None:
+            return
+        full_thought = "".join(self._reasoning_parts)
+        part = {"type": "summary_text", "text": full_thought}
+        item = {
+            "id": self._reasoning_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [part],
+        }
+        out.append(
+            self._frame(
+                "response.reasoning_summary_text.done",
+                {"item_id": self._reasoning_id, "output_index": self._reasoning_index, "summary_index": 0, "text": full_thought},
+            )
+        )
+        out.append(
+            self._frame(
+                "response.reasoning_summary_part.done",
+                {"item_id": self._reasoning_id, "output_index": self._reasoning_index, "summary_index": 0, "part": part},
+            )
+        )
+        out.append(self._frame("response.output_item.done", {"output_index": self._reasoning_index, "item": item}))
+        self._completed_items.append(item)
+        self._reasoning_id = None
+        self._reasoning_index = -1
+        self._reasoning_parts.clear()
+
+    def _close_message(self, out: List[str]) -> None:
+        if self._msg_id is None:
+            return
+        full_text = "".join(self._msg_parts)
+        part = {"type": "output_text", "text": full_text, "annotations": []}
+        item = {
+            "id": self._msg_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [part],
+        }
+        out.append(
+            self._frame(
+                "response.output_text.done",
+                {"item_id": self._msg_id, "output_index": self._msg_index, "content_index": 0, "text": full_text, "logprobs": []},
+            )
+        )
+        out.append(
+            self._frame(
+                "response.content_part.done",
+                {"item_id": self._msg_id, "output_index": self._msg_index, "content_index": 0, "part": part},
+            )
+        )
+        out.append(self._frame("response.output_item.done", {"output_index": self._msg_index, "item": item}))
+        self._completed_items.append(item)
+        self._msg_id = None
+        self._msg_index = -1
+        self._msg_parts.clear()
+
+    def emit_thought(self, delta: str) -> List[str]:
+        if not delta:
+            return []
+        out: List[str] = []
+        self._ensure_started(out)
+        self._close_message(out)
+        if self._reasoning_id is None:
+            self._reasoning_id = f"rs_{uuid.uuid4().hex[:24]}"
+            self._reasoning_index = len(self._completed_items)
+            self._reasoning_parts = []
+            out.append(
+                self._frame(
+                    "response.output_item.added",
+                    {
+                        "output_index": self._reasoning_index,
+                        "item": {"id": self._reasoning_id, "type": "reasoning", "status": "in_progress", "summary": []},
+                    },
+                )
+            )
+            out.append(
+                self._frame(
+                    "response.reasoning_summary_part.added",
+                    {
+                        "item_id": self._reasoning_id,
+                        "output_index": self._reasoning_index,
+                        "summary_index": 0,
+                        "part": {"type": "summary_text", "text": ""},
+                    },
+                )
+            )
+        self._reasoning_parts.append(delta)
+        out.append(
+            self._frame(
+                "response.reasoning_summary_text.delta",
+                {"item_id": self._reasoning_id, "output_index": self._reasoning_index, "summary_index": 0, "delta": delta},
+            )
+        )
+        return out
+
+    def emit_text(self, delta: str) -> List[str]:
+        if not delta:
+            return []
+        out: List[str] = []
+        self._ensure_started(out)
+        self._close_reasoning(out)
+        if self._msg_id is None:
+            self._msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            self._msg_index = len(self._completed_items)
+            self._msg_parts = []
+            out.append(
+                self._frame(
+                    "response.output_item.added",
+                    {
+                        "output_index": self._msg_index,
+                        "item": {
+                            "id": self._msg_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        },
+                    },
+                )
+            )
+            out.append(
+                self._frame(
+                    "response.content_part.added",
+                    {
+                        "item_id": self._msg_id,
+                        "output_index": self._msg_index,
+                        "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    },
+                )
+            )
+        self._msg_parts.append(delta)
+        self._all_text_parts.append(delta)
+        out.append(
+            self._frame(
+                "response.output_text.delta",
+                {"item_id": self._msg_id, "output_index": self._msg_index, "content_index": 0, "delta": delta, "logprobs": []},
+            )
+        )
+        return out
+
+    def emit_tool_calls(self, tool_calls: Sequence[ToolCallRecord]) -> List[str]:
+        out: List[str] = []
+        self._ensure_started(out)
+        self._close_reasoning(out)
+        self._close_message(out)
+        for tc in tool_calls:
+            item_id = f"fc_{uuid.uuid4().hex[:24]}"
+            idx = len(self._completed_items)
+            args_json = json.dumps(tc.arguments, ensure_ascii=False, separators=(",", ":"))
+            out.append(
+                self._frame(
+                    "response.output_item.added",
+                    {
+                        "output_index": idx,
+                        "item": {
+                            "id": item_id,
+                            "type": "function_call",
+                            "status": "in_progress",
+                            "call_id": tc.call_id,
+                            "name": tc.name,
+                            "arguments": "",
+                        },
+                    },
+                )
+            )
+            if args_json:
+                out.append(
+                    self._frame(
+                        "response.function_call_arguments.delta",
+                        {"item_id": item_id, "output_index": idx, "call_id": tc.call_id, "delta": args_json},
+                    )
+                )
+            out.append(
+                self._frame(
+                    "response.function_call_arguments.done",
+                    {"item_id": item_id, "output_index": idx, "call_id": tc.call_id, "name": tc.name, "arguments": args_json},
+                )
+            )
+            done_item = {
+                "id": item_id,
+                "type": "function_call",
+                "status": "completed",
+                "call_id": tc.call_id,
+                "name": tc.name,
+                "arguments": args_json,
+            }
+            out.append(self._frame("response.output_item.done", {"output_index": idx, "item": done_item}))
+            self._completed_items.append(done_item)
+        return out
+
+    def emit_done(self, usage: UsageStats, *, stop_reason: str = "end_turn", has_tool_calls: bool = False) -> List[str]:
+        out: List[str] = []
+        self._ensure_started(out)
+        self._close_reasoning(out)
+        self._close_message(out)
+        incomplete_reason = _responses_incomplete_reason(stop_reason, has_tool_calls=has_tool_calls)
+        status = "incomplete" if incomplete_reason else "completed"
+        event_type = "response.incomplete" if incomplete_reason else "response.completed"
+        env = _responses_envelope(
+            response_id=self.response_id,
+            model=self.model,
+            created_at=self.created_at,
+            status=status,
+            output=list(self._completed_items),
+            output_text="".join(self._all_text_parts),
+            usage=_usage_to_responses_dict(usage),
+            incomplete_details={"reason": incomplete_reason} if incomplete_reason else None,
+        )
+        out.append(self._frame(event_type, {"response": env}))
+        return out
+
+    def emit_error(self, message: str, *, code: str = "server_error") -> List[str]:
+        out: List[str] = []
+        self._ensure_started(out)
+        self._close_reasoning(out)
+        self._close_message(out)
+        err_obj = {"code": code, "message": message}
+        out.append(self._frame("error", {"code": code, "message": message, "param": None}))
+        env = _responses_envelope(
+            response_id=self.response_id,
+            model=self.model,
+            created_at=self.created_at,
+            status="failed",
+            output=list(self._completed_items),
+            output_text="".join(self._all_text_parts),
+            usage=None,
+            error=err_obj,
+        )
+        out.append(self._frame("response.failed", {"response": env}))
+        return out

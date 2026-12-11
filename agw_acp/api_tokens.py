@@ -261,17 +261,18 @@ class ApiTokenStore:
         # When master `ACP_API_KEY` is unset:
         # - Explicitly disabled sub-tokens are ALWAYS rejected (even if no other sub-token is enabled).
         # - Matching enabled sub-tokens authenticate the request cleanly.
-        # - Missing key is permitted ONLY on loopback (`allow_anonymous=True`) or when no sub-tokens exist.
-        # - Unknown non-empty keys are rejected whenever any sub-token is enabled (or on non-loopback with tokens).
+        # - Missing key is permitted ONLY on loopback (`allow_anonymous=True`); non-loopback without a master
+        #   key ALWAYS fails closed (preventing silent anonymous takeover when deleting the last sub-token).
+        # - Unknown non-empty keys are rejected on non-loopback or whenever any sub-token is enabled on loopback.
         if matched_disabled:
             return False, None, False
         if matched_entry is not None:
             return True, matched_entry, False
         if not cand:
-            if not self._allow_anonymous and bool(snap):
+            if not self._allow_anonymous:
                 return False, None, False
             return True, None, True
-        if any_enabled or (not self._allow_anonymous and bool(snap)):
+        if any_enabled or not self._allow_anonymous:
             return False, None, False
         return True, None, True
 

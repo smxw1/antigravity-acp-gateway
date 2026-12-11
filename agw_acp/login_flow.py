@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 from .account_manager import AccountManager
-from .acp_process import _build_subprocess_env
+from .acp_process import _build_subprocess_env, resolve_command_argv
 from .config import GatewayConfig
 from .log_buffer import redact_sensitive_text
 
@@ -173,11 +173,7 @@ class LoginFlow:
 
 
 def _build_login_argv(acct_cfg: GatewayConfig) -> List[str]:
-    argv = list(acct_cfg.agy_command) + list(acct_cfg.agy_acp_subcommand)
-    if argv and not os.path.isabs(argv[0]):
-        resolved = shutil.which(argv[0])
-        if resolved:
-            argv[0] = resolved
+    argv = resolve_command_argv(list(acct_cfg.agy_command) + list(acct_cfg.agy_acp_subcommand))
     argv += ["--login", "--gemini-dir", str(acct_cfg.resolved_gemini_dir)]
     if acct_cfg.app_data_dir is not None:
         argv += ["--app-data-dir", str(acct_cfg.app_data_dir)]
@@ -300,6 +296,7 @@ class LoginFlowManager:
                 expires_at=now + self.config.login_flow_ttl,
                 proc=proc,
             )
+            self.account_manager.set_active_login_flow(rec.account_id, flow_id)
             flow.reader_tasks = [
                 asyncio.create_task(self._read_stream(flow, proc.stdout), name=f"login-out-{flow_id[:10]}"),
                 asyncio.create_task(self._read_stream(flow, proc.stderr), name=f"login-err-{flow_id[:10]}"),
@@ -377,16 +374,24 @@ class LoginFlowManager:
 
     async def _watch_flow(self, flow: LoginFlow) -> None:
         try:
-            rem = max(1.0, flow.expires_at - time.monotonic())
-            try:
-                rc = await asyncio.wait_for(flow.proc.wait(), timeout=rem)
-            except asyncio.TimeoutError:
-                await _terminate_proc(flow.proc)
-                if flow.status not in _TERMINAL_STATUSES:
-                    flow.status = "expired"
-                    flow.error = "OAuth login flow timed out before completion"
-                    await self.account_manager.mark_login_failed(flow.account_id, flow.error)
-                return
+            while True:
+                rem = flow.expires_at - time.monotonic()
+                try:
+                    rc = await asyncio.wait_for(flow.proc.wait(), timeout=max(0.5, rem))
+                    break
+                except asyncio.TimeoutError:
+                    if flow.expires_at > time.monotonic() and flow.status not in _TERMINAL_STATUSES:
+                        continue
+                    await _terminate_proc(flow.proc)
+                    if flow.status not in _TERMINAL_STATUSES:
+                        flow.status = "expired"
+                        flow.error = "OAuth login flow timed out before completion"
+                        await self.account_manager.mark_login_failed(
+                            flow.account_id,
+                            flow.error,
+                            expected_flow_id=flow.flow_id,
+                        )
+                    return
 
             for rt in flow.reader_tasks:
                 if not rt.done():
@@ -402,13 +407,21 @@ class LoginFlowManager:
             if rc == 0:
                 flow.status = "completed"
                 flow.error = ""
-                await self.account_manager.mark_login_succeeded(flow.account_id, email=flow.email)
+                await self.account_manager.mark_login_succeeded(
+                    flow.account_id,
+                    email=flow.email,
+                    expected_flow_id=flow.flow_id,
+                )
                 log.info("ACP OAuth login succeeded: account=%s email=%s", flow.account_id, flow.email or "(unknown)")
             else:
                 flow.status = "failed"
                 tail = " | ".join(flow.output_lines[-3:]) if flow.output_lines else ""
                 flow.error = f"agy acp --login exited with code {rc}" + (f": {tail}" if tail else "")
-                await self.account_manager.mark_login_failed(flow.account_id, flow.error)
+                await self.account_manager.mark_login_failed(
+                    flow.account_id,
+                    flow.error,
+                    expected_flow_id=flow.flow_id,
+                )
                 log.warning("ACP OAuth login failed: account=%s rc=%s", flow.account_id, rc)
         except asyncio.CancelledError:
             raise
@@ -463,9 +476,9 @@ class LoginFlowManager:
                 pass
         flow.done_event.set()
         if status == "failed":
-            await self.account_manager.mark_login_failed(flow.account_id, flow.error)
+            await self.account_manager.mark_login_failed(flow.account_id, flow.error, expected_flow_id=flow.flow_id)
         elif status == "cancelled" and clear_account_pending:
-            await self.account_manager.clear_pending_login(flow.account_id)
+            await self.account_manager.clear_pending_login(flow.account_id, expected_flow_id=flow.flow_id)
 
     async def _resolve_flow(
         self,
@@ -546,6 +559,24 @@ class LoginFlowManager:
 
             flow.status = "exchanging"
             flow.submitted = True
+            # Extend watcher deadline so submissions made near flow expiry still get the full exchange timeout.
+            flow.expires_at = max(flow.expires_at, time.monotonic() + float(self.config.login_exchange_timeout) + 5.0)
+            if (
+                flow.oauth_mode == "loopback"
+                and flow.agy_loopback_port
+                and extracted_code
+                and stdin_payload.startswith("http://localhost/auth/callback?")
+            ):
+                base_redirect = (
+                    flow.agy_redirect_uri.split("?", 1)[0]
+                    if flow.agy_redirect_uri
+                    else f"http://localhost:{flow.agy_loopback_port}{flow.agy_loopback_path}"
+                )
+                params = {"code": extracted_code}
+                eff_st = flow.oauth_state or (effective_state or "")
+                if eff_st:
+                    params["state"] = eff_st
+                stdin_payload = f"{base_redirect}?{urlencode(params)}"
 
             wrote_stdin = False
             if flow.proc.stdin is not None and not flow.proc.stdin.is_closing() and flow.proc.returncode is None:

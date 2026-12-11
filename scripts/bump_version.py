@@ -116,7 +116,7 @@ def main() -> int:
     root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
     init_ver, proj_ver = read_versions(root)
 
-    if args.check or not args.new_version:
+    if args.check or (not args.new_version and not args.agy):
         if not SEMVER_RE.match(init_ver):
             print(f"ERROR: agw_acp/__init__.py version is not valid SemVer: {init_ver!r}", file=sys.stderr)
             return 1
@@ -129,6 +129,15 @@ def main() -> int:
                 print(f"ERROR: tag {args.tag!r} does not match expected {expected_tag!r}", file=sys.stderr)
                 return 1
         print(f"OK: version={init_ver}" + (f" tag={args.tag}" if args.tag else ""))
+        return 0
+
+    if not args.new_version and args.agy:
+        agy_ver = args.agy.strip()
+        if not AGY_VER_RE.match(agy_ver):
+            print(f"ERROR: invalid --agy version: {args.agy!r}", file=sys.stderr)
+            return 1
+        agy_changed = update_agy_version(root, agy_ver)
+        print(f"Updated default AGY_VERSION={agy_ver} in: {', '.join(agy_changed) if agy_changed else '(no changes)'}")
         return 0
 
     new_ver = args.new_version.strip().lstrip("vV")

@@ -7,6 +7,7 @@ import logging
 import os
 import pathlib
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, List, Optional, Set, Tuple
@@ -90,12 +91,21 @@ def _is_safe_real_dir(path: pathlib.Path, *, stop_at: Optional[pathlib.Path] = N
 
 
 def _truncate_log_keep_tail(path: pathlib.Path, *, max_bytes: int, min_idle_seconds: float = 0.0, now_ts: Optional[float] = None) -> int:
-    """Safely truncate an oversized idle log file in-place using post-open fstat."""
+    """Safely truncate an oversized idle log file in-place using O_NOFOLLOW (when supported) and post-open fstat."""
     try:
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink():
             return 0
-        with path.open("r+b") as fh:
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(str(path), flags)
+        try:
+            fh = os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
             st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return 0
             size = st.st_size
             if size <= max_bytes:
                 return 0
@@ -105,7 +115,8 @@ def _truncate_log_keep_tail(path: pathlib.Path, *, max_bytes: int, min_idle_seco
                     return 0
             keep = min(_TRUNCATE_TAIL_BYTES, max(65536, max_bytes // 4))
             fh.seek(max(0, size - keep))
-            tail = fh.read()
+            # Bound read bytes in case an external writer appends concurrently right after fstat.
+            tail = fh.read(keep * 2)
             nl = tail.find(b"\n")
             if nl != -1 and nl + 1 < len(tail):
                 tail = tail[nl + 1 :]
@@ -185,46 +196,66 @@ def run_storage_cleanup(
     for gemini_dir, logs_dir in _collect_cleanup_targets(config):
         cli_dir = gemini_dir / "antigravity-cli"
 
-        # 1) Clean stale brain/<session_id> directories (verify no symlink along gemini_dir -> brain)
+        # 1) Index brain/<session_id> directories and grouped conversations/<session_id>.* files together so
+        # SQLite WAL siblings (.db / .db-wal / .db-shm / .db-journal) and brain artifacts are never split mid-life.
         brain_root = cli_dir / "brain"
+        brain_entries: dict[str, tuple[pathlib.Path, float]] = {}
         if _is_safe_real_dir(brain_root, stop_at=gemini_dir):
             try:
                 for entry in list(brain_root.iterdir()):
                     if entry.is_symlink() or not entry.is_dir():
                         continue
-                    if entry.name in active_set:
-                        continue
-                    if _latest_brain_mtime(entry) < cutoff:
-                        sz = _dir_size_bytes(entry)
-                        try:
-                            shutil.rmtree(entry, ignore_errors=False)
-                            removed_brain += 1
-                            freed += sz
-                        except OSError:
-                            pass
+                    brain_entries[entry.name] = (entry, _latest_brain_mtime(entry))
             except OSError:
                 pass
 
-        # 2) Clean stale conversations/<session_id>.db / .pb / -wal / -shm files
         conv_root = cli_dir / "conversations"
+        conv_groups: dict[str, list[tuple[pathlib.Path, os.stat_result]]] = {}
+        conv_group_mtime: dict[str, float] = {}
         if _is_safe_real_dir(conv_root, stop_at=gemini_dir):
             try:
                 for entry in list(conv_root.iterdir()):
                     if entry.is_symlink() or not entry.is_file():
                         continue
-                    sid = _extract_session_id_from_conv_file(entry.name)
-                    if sid in active_set:
-                        continue
+                    sid = _extract_session_id_from_conv_file(entry.name) or entry.name
                     try:
                         st = entry.stat()
-                        if st.st_mtime < cutoff:
-                            entry.unlink()
-                            removed_conv += 1
-                            freed += st.st_size
                     except OSError:
-                        pass
+                        continue
+                    conv_groups.setdefault(sid, []).append((entry, st))
+                    prev_mt = conv_group_mtime.get(sid)
+                    if prev_mt is None or st.st_mtime > prev_mt:
+                        conv_group_mtime[sid] = st.st_mtime
             except OSError:
                 pass
+
+        for sid, (entry, b_mtime) in brain_entries.items():
+            if sid in active_set:
+                continue
+            group_mt = max(b_mtime, conv_group_mtime.get(sid, b_mtime))
+            if group_mt < cutoff:
+                sz = _dir_size_bytes(entry)
+                try:
+                    shutil.rmtree(entry, ignore_errors=False)
+                    removed_brain += 1
+                    freed += sz
+                except OSError:
+                    pass
+
+        for sid, members in conv_groups.items():
+            if sid in active_set:
+                continue
+            c_mtime = conv_group_mtime[sid]
+            b_pair = brain_entries.get(sid)
+            group_mt = max(c_mtime, b_pair[1]) if b_pair is not None else c_mtime
+            if group_mt < cutoff:
+                for entry, st in members:
+                    try:
+                        entry.unlink()
+                        removed_conv += 1
+                        freed += st.st_size
+                    except OSError:
+                        pass
 
         # 3) Clean stale worker logs (`acp_tools.log.<pid>` etc.) & cap main log files in-place
         if _is_safe_real_dir(logs_dir):

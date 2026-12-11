@@ -751,7 +751,15 @@ class _LinearGlobMatcher:
             if not matched:
                 break
             orig_start = start if idx_map is None else idx_map[start]
-            orig_end = pos if idx_map is None else idx_map[pos]
+            if idx_map is None:
+                orig_end = pos
+            elif 0 < pos < len(idx_map) - 1 and idx_map[pos] == idx_map[pos - 1]:
+                split_orig = idx_map[pos]
+                orig_end = split_orig + 1
+                while pos < len(idx_map) - 1 and idx_map[pos] == split_orig:
+                    pos += 1
+            else:
+                orig_end = idx_map[pos]
             pieces.append(body[orig_cursor:orig_start])
             pieces.append(replacement)
             low_cursor = pos

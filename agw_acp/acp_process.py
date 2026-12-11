@@ -224,6 +224,10 @@ def _build_subprocess_env(config: GatewayConfig) -> Dict[str, str]:
         env["https_proxy"] = config.proxy_url
         env.pop("ALL_PROXY", None)
         env.pop("all_proxy", None)
+    else:
+        # Align direct egress with `quota_client.py` (`trust_env=False`) when no proxy_url is configured.
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(k, None)
 
     # Unconditionally ensure loopback bypasses ANY inherited or configured proxy so
     # agy acp always reaches our local 127.0.0.1 VirtualMCPServer directly (and never leaks route_token).
@@ -242,6 +246,20 @@ def _build_subprocess_env(config: GatewayConfig) -> Dict[str, str]:
     return env
 
 
+def resolve_command_argv(raw_argv: Sequence[str]) -> List[str]:
+    """Resolve bare executables via PATH and wrap Windows `.cmd`/`.bat` shims for `create_subprocess_exec`."""
+    argv = list(raw_argv)
+    if argv and not os.path.isabs(argv[0]):
+        resolved = shutil.which(argv[0])
+        if resolved:
+            argv[0] = resolved
+    if os.name == "nt" and argv and pathlib.Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
+        comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
+        # Use `/d /c call` instead of `/d /s /c` so cmd.exe preserves quotes when multiple paths contain spaces.
+        return [comspec, "/d", "/c", "call", *argv]
+    return argv
+
+
 def _build_acp_argv(
     config: GatewayConfig,
     *,
@@ -249,12 +267,7 @@ def _build_acp_argv(
     log_file: pathlib.Path,
     process_per_session: bool,
 ) -> List[str]:
-    argv = list(config.agy_command) + list(config.agy_acp_subcommand)
-    # Resolve bare commands / Windows .cmd/.bat shims via PATH so CreateProcess finds them reliably.
-    if argv and not os.path.isabs(argv[0]):
-        resolved = shutil.which(argv[0])
-        if resolved:
-            argv[0] = resolved
+    argv = resolve_command_argv(list(config.agy_command) + list(config.agy_acp_subcommand))
     argv += ["--agent", config.agent_name]
     argv += ["--gemini-dir", str(gemini_dir)]
     if config.app_data_dir is not None:
@@ -738,56 +751,62 @@ class AcpProcess:
             dq.push({"_acp_eof": True, "error": msg})
 
     async def close(self) -> None:
-        async with self._close_lock:
-            if self._closed:
-                return
-            self._closed = True
-            cur = asyncio.current_task()
-            proc = self._proc
-            try:
-                for task in list(self._bg_tasks):
-                    if task is not cur and not task.done():
-                        task.cancel()
-                if proc is not None:
-                    try:
-                        if proc.stdin is not None and not proc.stdin.is_closing():
-                            proc.stdin.close()
-                    except Exception:
-                        pass
-                    if proc.returncode is None:
+        with anyio.CancelScope(shield=True):
+            async with self._close_lock:
+                if self._closed:
+                    return
+                self._closed = True
+                cur = asyncio.current_task()
+                proc = self._proc
+                try:
+                    for task in list(self._bg_tasks):
+                        if task is not cur and not task.done():
+                            task.cancel()
+                    if proc is not None:
                         try:
-                            await asyncio.wait_for(proc.wait(), timeout=1.5)
-                        except asyncio.TimeoutError:
-                            try:
-                                proc.terminate()
-                                await asyncio.wait_for(proc.wait(), timeout=2.0)
-                            except asyncio.TimeoutError:
-                                try:
-                                    proc.kill()
-                                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                                except Exception:
-                                    pass
-                            except Exception:
-                                pass
-                for task in (self._stdout_task, self._stderr_task):
-                    if task is not None and task is not cur and not task.done():
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-            finally:
-                if proc is not None:
-                    transport = getattr(proc, "_transport", None)
-                    if transport is not None:
-                        try:
-                            transport.close()
+                            if proc.stdin is not None and not proc.stdin.is_closing():
+                                proc.stdin.close()
                         except Exception:
                             pass
-                self._stdout_task = None
-                self._stderr_task = None
-                self._proc = None
-                self._fail_all_pending()
+                        if proc.returncode is None:
+                            try:
+                                await asyncio.wait_for(proc.wait(), timeout=1.5)
+                            except asyncio.TimeoutError:
+                                try:
+                                    proc.terminate()
+                                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                                except asyncio.TimeoutError:
+                                    try:
+                                        proc.kill()
+                                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                                    except Exception:
+                                        pass
+                                except Exception:
+                                    pass
+                    for task in (self._stdout_task, self._stderr_task):
+                        if task is not None and task is not cur and not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                finally:
+                    if proc is not None:
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except (ProcessLookupError, OSError):
+                                pass
+                        transport = getattr(proc, "_transport", None)
+                        if transport is not None:
+                            try:
+                                transport.close()
+                            except Exception:
+                                pass
+                    self._stdout_task = None
+                    self._stderr_task = None
+                    self._proc = None
+                    self._fail_all_pending()
 
 
 class AcpProcessPool:

@@ -22,6 +22,7 @@
         statsSeq: 0,
         consumptionSeq: 0,
         overviewSeq: 0,
+        accountsSeq: 0,
         promptSettingsLoaded: false,
         promptSettingsDirty: false,
         promptSettingsBusy: false,
@@ -213,6 +214,11 @@
         closeTestMsgModal();
         state.promptSettingsDirty = false;
         state.promptSettingsLoaded = false;
+        state.sessionSettingsDirty = false;
+        state.sessionSettingsLoaded = false;
+        state.activeFlowId = null;
+        state.activeFlowTerminal = false;
+        state.cachedModels = [];
         $("unconfiguredSection").classList.add("hidden");
         $("loginSection").classList.remove("hidden");
         $("mainSection").classList.add("hidden");
@@ -226,8 +232,10 @@
         $("mainSection").classList.remove("hidden");
         if (!state.authRequired) {
             $("loopbackBanner").classList.remove("hidden");
+            $("logoutBtn").classList.add("hidden");
         } else {
             $("loopbackBanner").classList.add("hidden");
+            $("logoutBtn").classList.remove("hidden");
         }
         renderSnippets();
         if (state.activeTab === "stats" && !state.statsPollTimer) {
@@ -247,7 +255,18 @@
         try {
             const headers = state.token ? { Authorization: "Bearer " + state.token } : {};
             const resp = await fetch("/auth/session", { headers });
-            const info = await resp.json();
+            let info = null;
+            try {
+                info = await resp.json();
+            } catch (_) {
+                info = null;
+            }
+            if (!resp.ok || !info || typeof info !== "object") {
+                showLoginView();
+                const detail = info && typeof info.detail === "string" ? info.detail : "HTTP " + resp.status;
+                showToast("校验登录态失败: " + detail, "error");
+                return;
+            }
             if (info.version) {
                 $("sidebarVersion").textContent = "v" + info.version;
             }
@@ -674,9 +693,15 @@
             if (buckets.length > 0) {
                 const lowName = String(g.displayName || "").toLowerCase();
                 if (lowName.includes("gemini")) {
-                    coveredFamilies.add("gemini");
-                    coveredFamilies.add("gemini-pro");
-                    coveredFamilies.add("gemini-flash");
+                    const hasPro = lowName.includes("pro");
+                    const hasFlash = lowName.includes("flash");
+                    if (hasPro) coveredFamilies.add("gemini-pro");
+                    if (hasFlash) coveredFamilies.add("gemini-flash");
+                    if (!hasPro && !hasFlash) {
+                        coveredFamilies.add("gemini");
+                        coveredFamilies.add("gemini-pro");
+                        coveredFamilies.add("gemini-flash");
+                    }
                 }
                 if (lowName.includes("claude")) coveredFamilies.add("claude");
                 if (lowName.includes("gpt") || lowName.includes("openai")) coveredFamilies.add("gpt");
@@ -867,6 +892,9 @@
         } else if (acct.raw_status === "ready") {
             stBadge.className = "status-badge enabled";
             stBadge.textContent = "已启用";
+        } else if (acct.raw_status === "error") {
+            stBadge.className = "status-badge danger";
+            stBadge.textContent = "异常";
         } else {
             stBadge.className = "status-badge badge-warn";
             stBadge.textContent = acct.raw_status === "pending_login" ? "待登录" : "未授权";
@@ -1116,8 +1144,10 @@
     }
 
     async function loadAccounts() {
+        const mySeq = ++state.accountsSeq;
         try {
             const data = await apiFetch("/panel/accounts");
+            if (mySeq !== state.accountsSeq) return;
             const items = Array.isArray(data.accounts) ? data.accounts : [];
             state.accounts = items;
             const validIds = new Set(items.map((a) => a.account_id));
@@ -1157,6 +1187,7 @@
 
             renderAccountsList();
         } catch (err) {
+            if (mySeq !== state.accountsSeq) return;
             showToast("加载凭证列表失败: " + err.message, "error");
         }
     }
@@ -2346,6 +2377,11 @@
             }
             const data = ovRes.value;
             const rt = data.runtime || {};
+            if (rt.default_model) {
+                const tl = rt.default_thought_level ? "-" + rt.default_thought_level : "";
+                const baseDef = String(rt.default_model);
+                state.defaultModel = tl && !baseDef.endsWith(tl) ? baseDef + tl : baseDef;
+            }
             const s = data.sessions || {};
             const ut = (data.accounts && data.accounts.usage_totals) || {};
             const grid = $("runtimeGrid");
@@ -2379,6 +2415,7 @@
                 grid.appendChild(item);
             });
         } catch (err) {
+            if (seq !== state.overviewSeq) return;
             showToast("加载配置总览失败: " + err.message, "error");
         }
     }
@@ -2390,6 +2427,7 @@
         try {
             const data = await apiFetch("/panel/models?refresh=true");
             const models = Array.isArray(data.models) ? data.models : [];
+            state.cachedModels = models;
             const grid = $("modelsGrid");
             grid.replaceChildren();
             if (models.length === 0) {
@@ -2493,6 +2531,7 @@
             });
             vp.scrollTop = vp.scrollHeight;
         } catch (err) {
+            if (mySeq !== state.logSeq) return;
             showToast("加载日志失败: " + err.message, "error");
         }
     }

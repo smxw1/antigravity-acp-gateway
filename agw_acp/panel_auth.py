@@ -138,7 +138,7 @@ class PanelAuthManager:
     def issue_session(self) -> Tuple[str, int]:
         now = time.monotonic()
         self._prune_sessions(now)
-        raw_token = secrets.token_urlsafe(32)
+        raw_token = f"agwsess_{secrets.token_urlsafe(32)}"
         ttl = int(self.config.panel_session_ttl)
         pwd_hash = _sha256_hex(self.config.effective_panel_password)
         self._sessions[_sha256_hex(raw_token)] = (now + ttl, pwd_hash)
@@ -187,6 +187,9 @@ class PanelAuthManager:
         if self._check_session_token(presented, expected):
             return True, None
         if self.config.panel_allow_direct_password:
+            # Expired or password-rotated gateway session tokens must not trigger direct-password IP lockouts.
+            if presented.startswith("agwsess_"):
+                return False, None
             rate_err = self.check_rate_limit(request)
             if rate_err is not None:
                 return False, rate_err

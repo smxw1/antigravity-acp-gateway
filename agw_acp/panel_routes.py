@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from starlette.requests import ClientDisconnect
 
 from . import __version__
 from .account_manager import AccountManager, mask_proxy_url
@@ -47,11 +48,14 @@ async def _read_panel_json(
         return None, JSONResponse(status_code=415, content={"detail": "仅支持 application/json 请求体"})
     chunks = []
     total = 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if total > max_bytes:
-            return None, JSONResponse(status_code=413, content={"detail": "请求体过大"})
-        chunks.append(chunk)
+    try:
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > max_bytes:
+                return None, JSONResponse(status_code=413, content={"detail": "请求体过大"})
+            chunks.append(chunk)
+    except ClientDisconnect:
+        return None, JSONResponse(status_code=499, content={"detail": "客户端已断开连接"})
     raw = b"".join(chunks).strip()
     if not raw:
         return {}, None
@@ -136,7 +140,12 @@ def build_panel_router(
     router = APIRouter()
     eff_prompt_settings = prompt_settings or sessions.prompt_settings
     eff_session_policy = session_policy or sessions.session_policy
-    eff_api_tokens = api_tokens or ApiTokenStore(master_api_key=config.api_key, file_path=None)
+    eff_api_tokens = api_tokens or ApiTokenStore(
+        master_api_key=config.api_key,
+        panel_password=config.effective_panel_password,
+        allow_anonymous=panel_auth.is_loopback,
+        file_path=None,
+    )
 
     # ------------------------------------------------------------------
     # Web Control Panel Frontend
@@ -260,6 +269,9 @@ def build_panel_router(
             return JSONResponse(result)
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except OSError as exc:
+            log.error("Failed to prepare workspace or persist registry for login flow: %s", exc)
+            return JSONResponse(status_code=503, content={"detail": "账号目录准备或配置落盘失败，请检查磁盘空间与权限"})
         except Exception as exc:
             err_msg = redact_sensitive_text(str(exc))[:300]
             log.error("Failed to start ACP OAuth login flow: %s", err_msg)
@@ -295,6 +307,9 @@ def build_panel_router(
             return JSONResponse(status_code=404, content={"detail": str(exc.args[0] if exc.args else exc)})
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except OSError as exc:
+            log.error("Failed to prepare workspace or persist registry for login flow: %s", exc)
+            return JSONResponse(status_code=503, content={"detail": "账号目录准备或配置落盘失败，请检查磁盘空间与权限"})
         except Exception as exc:
             log.error("Failed to process OAuth callback submission: %s", redact_sensitive_text(str(exc)))
             return JSONResponse(status_code=500, content={"detail": "处理 OAuth 回调失败，请查看服务端日志"})
@@ -738,8 +753,12 @@ def build_panel_router(
         if not enabled:
             for aid in account_ids:
                 await login_flows.cancel_flows_for_account(aid)
-        res = await account_manager.batch_toggle_accounts(account_ids, enabled)
-        return JSONResponse(res)
+        try:
+            res = await account_manager.batch_toggle_accounts(account_ids, enabled)
+            return JSONResponse(res)
+        except OSError as exc:
+            log.error("Failed to persist registry in batch_toggle_accounts: %s", exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.post("/panel/accounts/batch/delete")
     async def panel_batch_delete_accounts(request: Request) -> JSONResponse:
@@ -754,8 +773,12 @@ def build_panel_router(
             return id_err  # type: ignore[return-value]
         for aid in account_ids:
             await login_flows.cancel_flows_for_account(aid)
-        res = await account_manager.batch_delete_accounts(account_ids)
-        return JSONResponse(res)
+        try:
+            res = await account_manager.batch_delete_accounts(account_ids)
+            return JSONResponse(res)
+        except OSError as exc:
+            log.error("Failed to persist registry in batch_delete_accounts: %s", exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.post("/panel/accounts/{account_id}/toggle")
     async def panel_toggle_account(account_id: str, request: Request) -> JSONResponse:
@@ -776,6 +799,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.patch("/panel/accounts/{account_id}")
     async def panel_update_account(account_id: str, request: Request) -> JSONResponse:
@@ -794,6 +820,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     # ------------------------------------------------------------------
     # AGW-Style Call Statistics & Account Consumption (/panel/stats*)
@@ -906,6 +935,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.post("/panel/accounts/{account_id}/quota")
     async def panel_query_account_quota(account_id: str, request: Request) -> JSONResponse:
@@ -920,6 +952,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.post("/panel/accounts/{account_id}/probe")
     async def panel_probe_account(account_id: str, request: Request) -> JSONResponse:
@@ -933,6 +968,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.post("/panel/accounts/{account_id}/test-message")
     async def panel_test_account_message(account_id: str, request: Request) -> JSONResponse:
@@ -947,12 +985,15 @@ def build_panel_router(
         raw_message = body.get("message")
         message = str(raw_message) if isinstance(raw_message, str) else ""
         raw_timeout = body.get("timeout", 45.0)
-        try:
-            timeout_val = float(raw_timeout)
-            if not math.isfinite(timeout_val):
-                timeout_val = 45.0
-        except (TypeError, ValueError):
+        if isinstance(raw_timeout, bool):
             timeout_val = 45.0
+        else:
+            try:
+                timeout_val = float(raw_timeout)
+                if not math.isfinite(timeout_val):
+                    timeout_val = 45.0
+            except (TypeError, ValueError, OverflowError):
+                timeout_val = 45.0
         try:
             res = await account_manager.test_account_message(
                 account_id,
@@ -965,6 +1006,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.post("/panel/accounts/{account_id}/restart")
     async def panel_restart_account(account_id: str, request: Request) -> JSONResponse:
@@ -978,6 +1022,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.delete("/panel/accounts/{account_id}")
     async def panel_delete_account(account_id: str, request: Request) -> JSONResponse:
@@ -992,6 +1039,9 @@ def build_panel_router(
             return JSONResponse(status_code=400, content={"detail": str(exc)})
         except KeyError:
             return JSONResponse(status_code=404, content={"detail": f"账号不存在: {account_id}"})
+        except OSError as exc:
+            log.error("Failed to persist registry for account %s: %s", account_id, exc)
+            return JSONResponse(status_code=503, content={"detail": "账号配置写入磁盘失败，请检查磁盘空间与权限"})
 
     @router.get("/panel/models")
     async def panel_models(request: Request) -> JSONResponse:

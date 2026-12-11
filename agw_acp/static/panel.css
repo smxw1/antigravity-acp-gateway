@@ -695,6 +695,11 @@ input[type="checkbox"] {
     border-color: var(--warning-border);
     color: var(--warning);
 }
+.status-badge.danger {
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+    color: var(--danger);
+}
 .status-badge.badge-tier-ultra {
     background: var(--warning-soft);
     border-color: var(--warning-border);
@@ -1334,7 +1339,7 @@ input[type="checkbox"] {
 }
 .token-create-row {
     display: grid;
-    grid-template-columns: minmax(150px, 1fr) minmax(220px, 1.3fr) minmax(170px, 1fr) auto;
+    grid-template-columns: minmax(150px, 1fr) minmax(220px, 1.3fr) auto;
     gap: 8px;
     align-items: center;
     margin-bottom: 12px;
