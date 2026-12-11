@@ -253,7 +253,7 @@ def resolve_command_argv(raw_argv: Sequence[str]) -> List[str]:
         resolved = shutil.which(argv[0])
         if resolved:
             argv[0] = resolved
-    if os.name == "nt" and argv and pathlib.Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
+    if os.name == "nt" and argv and pathlib.PureWindowsPath(argv[0]).suffix.lower() in (".cmd", ".bat"):
         comspec = os.environ.get("COMSPEC") or shutil.which("cmd.exe") or "cmd.exe"
         # Use `/d /c call` instead of `/d /s /c` so cmd.exe preserves quotes when multiple paths contain spaces.
         return [comspec, "/d", "/c", "call", *argv]
